@@ -1,31 +1,45 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Barcode,
   Building2,
   Check,
   ClipboardCheck,
+  Database,
   Download,
+  Gift,
   Image as ImageIcon,
   Monitor,
   Printer,
   Shield,
+  ShieldAlert,
   Trash2,
   Upload,
 } from 'lucide-react';
 import { formatRp, soundBeep, soundError, soundSuccess, todayIso, triggerPrint } from '../lib/format';
+import { isTauriDesktop, listInstalledPrinters, openCashDrawer, printSaleReceipt } from '../lib/receipt';
+import {
+  getDesktopStorageInfo,
+  readDesktopBackupFile,
+  type StorageInfo,
+  writeDesktopBackupFile,
+} from '../lib/storage';
 import { useAppStore } from '../store/useAppStore';
 import { BarcodeSvg } from '../components/BarcodeSvg';
 import { OperatorManager } from '../components/OperatorManager';
+import { PromoPointsManager } from '../components/PromoPointsManager';
+import { AuditLogView } from '../components/AuditLogView';
 import { useUiStore } from '../components/UiFeedback';
 import type { PaperSize, Product } from '../types/pos';
 
-type SetSub = 'aplikasi' | 'opname' | 'barcode' | 'printer' | 'display' | 'shift';
+type SetSub = 'aplikasi' | 'opname' | 'barcode' | 'printer' | 'promo' | 'audit' | 'display' | 'shift';
 type LabelTemplate = '33x15mm' | '50x30mm' | 'A4';
 
 export const SettingsPage: React.FC = () => {
   const {
     settings,
+    currentUser,
     products,
+    sales,
     opnameRecords,
     updateSettings,
     opnameStock,
@@ -40,6 +54,18 @@ export const SettingsPage: React.FC = () => {
 
   const [sub, setSub] = useState<SetSub>('aplikasi');
   const [saved, setSaved] = useState(false);
+  const [printers, setPrinters] = useState<string[]>([]);
+  const [testingPrint, setTestingPrint] = useState(false);
+  const [storageInfo, setStorageInfo] = useState<StorageInfo | null>(null);
+
+  useEffect(() => {
+    if (sub === 'printer') {
+      void listInstalledPrinters().then(setPrinters);
+    }
+    if (sub === 'aplikasi' && isTauriDesktop()) {
+      void getDesktopStorageInfo(settings.backupFolder).then(setStorageInfo);
+    }
+  }, [sub, settings.backupFolder]);
 
   // Display Harga
   const [displayCode, setDisplayCode] = useState('');
@@ -167,6 +193,10 @@ export const SettingsPage: React.FC = () => {
           { id: 'opname', label: 'Stok Opname', icon: ClipboardCheck },
           { id: 'barcode', label: 'Cetak Barcode', icon: Barcode },
           { id: 'printer', label: 'Printer & Pajak', icon: Printer },
+          { id: 'promo', label: 'Promo & Poin', icon: Gift },
+          ...(currentUser?.role === 'Master' || currentUser?.role === 'Supervisor'
+            ? [{ id: 'audit', label: 'Audit Log', icon: ShieldAlert }]
+            : []),
           { id: 'display', label: 'Display Harga', icon: Monitor },
           { id: 'shift', label: 'Operator & Akses', icon: Shield },
         ].map((t) => {
@@ -271,19 +301,56 @@ export const SettingsPage: React.FC = () => {
 
             <div className="space-y-4 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/50 p-5">
               <h2 className="text-lg font-bold">Backup &amp; Restore Database</h2>
-              <p className="text-xs text-[var(--text-secondary)]">
-                Ekspor seluruh data (barang, transaksi, suplier, pelanggan, kas, dan laporan) ke file JSON atau pulihkan dari file backup.
-              </p>
+              <div className="rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] p-3.5 text-xs">
+                <div className="flex items-center gap-2 font-bold text-[var(--accent-primary)]">
+                  <Database className="h-4 w-4" />
+                  Storage Engine: {isTauriDesktop() ? 'SQLite WAL (Desktop Persistent)' : 'LocalStorage (Browser Mode)'}
+                </div>
+                {storageInfo && (
+                  <div className="font-mono-tabular mt-1.5 space-y-0.5 text-[11px] text-[var(--text-secondary)]">
+                    <div className="truncate" title={storageInfo.db_path}>DB: {storageInfo.db_path} ({storageInfo.db_size_kb} KB)</div>
+                    <div className="truncate" title={storageInfo.backup_dir}>Backup: {storageInfo.backup_dir}</div>
+                  </div>
+                )}
+              </div>
+              {isTauriDesktop() && (
+                <div className="text-xs">
+                  <label className="mb-1 block text-[var(--text-secondary)]">Folder Backup Disk (kosong = Documents\KasirKu Backups)</label>
+                  <input
+                    value={settings.backupFolder || ''}
+                    onChange={(e) => updateSettings({ backupFolder: e.target.value })}
+                    placeholder="Contoh: D:\BackupKasir"
+                    className="font-mono-tabular w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2"
+                  />
+                </div>
+              )}
               <div className="flex flex-wrap gap-3">
                 <button
-                  onClick={() => {
+                  onClick={async () => {
                     runAutoBackup(true);
+                    if (isTauriDesktop()) {
+                      try {
+                        const savedPath = await writeDesktopBackupFile(
+                          `KasirKu-auto-${todayIso()}.json`,
+                          exportBackupJson(),
+                          settings.backupFolder
+                        );
+                        void getDesktopStorageInfo(settings.backupFolder).then(setStorageInfo);
+                        soundSuccess();
+                        toast(`Backup tersimpan ke disk: ${savedPath}`);
+                        return;
+                      } catch (err) {
+                        soundError();
+                        toast(`Gagal backup disk: ${String(err)}`, 'error');
+                        return;
+                      }
+                    }
                     soundSuccess();
                     toast('Backup harian berhasil dibuat!');
                   }}
                   className="btn-primary flex items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-semibold"
                 >
-                  <Shield className="h-4 w-4" /> Backup Sekarang
+                  <Shield className="h-4 w-4" /> Backup ke Disk Sekarang
                 </button>
                 <button onClick={handleDownloadBackup} className="flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-emerald-500">
                   <Download className="h-4 w-4" /> Download Backup (.json)
@@ -342,6 +409,44 @@ export const SettingsPage: React.FC = () => {
                   )}
                 </div>
               </div>
+
+              {isTauriDesktop() && storageInfo && storageInfo.backup_files.length > 0 && (
+                <div className="pt-2">
+                  <h3 className="mb-2 text-xs font-bold uppercase tracking-wider text-[var(--text-secondary)]">
+                    File Backup di Disk ({storageInfo.backup_files.length})
+                  </h3>
+                  <div className="space-y-1.5 text-xs">
+                    {storageInfo.backup_files.slice(0, 8).map((f) => (
+                      <div key={f.path} className="flex items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2">
+                        <div className="min-w-0">
+                          <span className="font-mono-tabular block truncate font-semibold">{f.filename}</span>
+                          <span className="text-[11px] text-[var(--text-secondary)]">{f.modified} · {f.size_kb} KB</span>
+                        </div>
+                        <button
+                          onClick={async () => {
+                            try {
+                              const content = await readDesktopBackupFile(f.path);
+                              if (importBackupJson(content)) {
+                                soundSuccess();
+                                toast(`Data dipulihkan dari ${f.filename}`);
+                              } else {
+                                soundError();
+                                toast('Format file backup tidak valid', 'error');
+                              }
+                            } catch (err) {
+                              soundError();
+                              toast(`Gagal membaca backup: ${String(err)}`, 'error');
+                            }
+                          }}
+                          className="ml-2 shrink-0 font-semibold text-[var(--accent-primary)] hover:underline"
+                        >
+                          Restore
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -566,7 +671,7 @@ export const SettingsPage: React.FC = () => {
         )}
 
         {sub === 'printer' && (
-          <div className="max-w-md space-y-4 text-sm">
+          <div className="max-w-lg space-y-4 text-sm">
             <h2 className="text-lg font-bold">Pengaturan Printer &amp; Pajak (PPN)</h2>
             <div>
               <label className="mb-1 block text-xs text-[var(--text-secondary)]">Ukuran Kertas Struk Default</label>
@@ -580,6 +685,168 @@ export const SettingsPage: React.FC = () => {
                 <option value="A4">Faktur Besar (A4)</option>
               </select>
             </div>
+
+            <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] p-3.5">
+              <input
+                type="checkbox"
+                checked={settings.autoPrintSilent !== false}
+                onChange={(e) => updateSettings({ autoPrintSilent: e.target.checked })}
+                className="mt-0.5 h-4 w-4"
+              />
+              <div>
+                <div className="text-xs font-bold text-[var(--text-primary)]">
+                  Cetak Otomatis Tanpa Dialog (Silent Print)
+                </div>
+                <div className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                  Saat aktif di aplikasi desktop <strong>KasirKu.exe</strong>, struk langsung tercetak ke printer default tanpa membuka form pilih printer.
+                  {!isTauriDesktop() && ' (Di mode browser web, dialog print browser tetap dipakai.)'}
+                </div>
+              </div>
+            </label>
+
+            <div>
+              <div className="mb-1 flex items-center justify-between">
+                <label className="text-xs text-[var(--text-secondary)]">Printer Tujuan</label>
+                {isTauriDesktop() && (
+                  <button
+                    type="button"
+                    onClick={() => void listInstalledPrinters().then(setPrinters)}
+                    className="text-[11px] font-semibold text-[var(--accent-primary)] hover:underline"
+                  >
+                    Refresh Daftar Printer
+                  </button>
+                )}
+              </div>
+              <select
+                value={settings.printerName || ''}
+                onChange={(e) => updateSettings({ printerName: e.target.value })}
+                className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2.5"
+              >
+                <option value="">Default Printer Windows</option>
+                {printers.map((pr) => (
+                  <option key={pr} value={pr}>
+                    {pr}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-xs text-[var(--text-secondary)]">Mode Cetak Desktop</label>
+                <select
+                  value={settings.printMode || 'gdi'}
+                  onChange={(e) => updateSettings({ printMode: e.target.value as 'gdi' | 'escpos' })}
+                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2.5 text-xs font-semibold"
+                >
+                  <option value="gdi">Standard Windows GDI (Driver)</option>
+                  <option value="escpos">Thermal ESC/POS Raw (USB/Laci Kas)</option>
+                </select>
+              </div>
+              <div className="flex flex-col justify-center gap-2 pt-3 text-xs">
+                <label className="flex cursor-pointer items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={settings.autoCutPaper !== false}
+                    onChange={(e) => updateSettings({ autoCutPaper: e.target.checked })}
+                    className="h-4 w-4"
+                  />
+                  <span>Auto-Cut Kertas (ESC/POS)</span>
+                </label>
+                <label className="flex cursor-pointer items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(settings.autoOpenDrawer)}
+                    onChange={(e) => updateSettings({ autoOpenDrawer: e.target.checked })}
+                    className="h-4 w-4"
+                  />
+                  <span>Buka Laci Kas saat Tunai</span>
+                </label>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={testingPrint}
+                onClick={async () => {
+                  setTestingPrint(true);
+                  try {
+                    const sample = sales[0] || {
+                      id: 'test',
+                      faktur: 'TEST-PRINT',
+                      tanggal: todayIso(),
+                      waktu: '12:00',
+                      jenisBayar: 'Tunai' as const,
+                      metodeBayar: 'Tunai' as const,
+                      nhari: 0,
+                      jatuhTempo: todayIso(),
+                      pelanggan: 'Test Print',
+                      sales: '-',
+                      items: [
+                        {
+                          productId: 't1',
+                          kode: 'TEST',
+                          nama: 'CONTOH BARANG TEST',
+                          satuan: 'PCS',
+                          qty: 1,
+                          hargaBeli: 5000,
+                          hargaJual: 10000,
+                          diskonPersen: 0,
+                          total: 10000,
+                        },
+                      ],
+                      subtotal: 10000,
+                      diskonPersen: 0,
+                      diskonNominal: 0,
+                      pajakNominal: 0,
+                      total: 10000,
+                      bayar: 10000,
+                      kembali: 0,
+                      terbayar: 10000,
+                      status: 'Lunas' as const,
+                      operator: 'System Test',
+                    };
+                    const res = await printSaleReceipt(sample, settings);
+                    soundSuccess();
+                    toast(
+                      res.mode === 'silent'
+                        ? `Test print dikirim ke ${res.printer || 'Default Printer'}`
+                        : 'Dialog test print browser dibuka'
+                    );
+                  } catch (err) {
+                    soundError();
+                    toast(`Test print gagal: ${String(err)}`, 'error');
+                  } finally {
+                    setTestingPrint(false);
+                  }
+                }}
+                className="ui-btn flex items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-4 py-2.5 text-xs font-semibold hover:border-[var(--accent-border)] disabled:opacity-50"
+              >
+                <Printer className="h-4 w-4" /> {testingPrint ? 'Mencetak...' : 'Test Print Struk'}
+              </button>
+              {isTauriDesktop() && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      const pr = await openCashDrawer(settings);
+                      soundSuccess();
+                      toast(`Perintah buka laci kas dikirim ke ${pr}`);
+                    } catch (err) {
+                      soundError();
+                      toast(`Gagal buka laci kas: ${String(err)}`, 'error');
+                    }
+                  }}
+                  className="ui-btn flex items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-4 py-2.5 text-xs font-semibold hover:border-[var(--accent-border)]"
+                >
+                  Test Buka Laci Kas
+                </button>
+              )}
+            </div>
+
+            <div className="h-px bg-[var(--border-subtle)]" />
+
             <label className="flex items-center gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">
               <input
                 type="checkbox"
@@ -617,6 +884,8 @@ export const SettingsPage: React.FC = () => {
           </div>
         )}
 
+        {sub === 'promo' && <PromoPointsManager />}
+        {sub === 'audit' && <AuditLogView />}
         {sub === 'shift' && <OperatorManager />}
       </div>
     </div>

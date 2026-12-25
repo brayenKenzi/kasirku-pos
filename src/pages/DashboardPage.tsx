@@ -2,6 +2,7 @@ import React, { useMemo } from 'react';
 import {
   AlertTriangle,
   ArrowUpRight,
+  Calculator,
   CalendarClock,
   CreditCard,
   DollarSign,
@@ -15,9 +16,10 @@ import { useAppStore } from '../store/useAppStore';
 
 interface DashboardPageProps {
   onNavigate: (tab: 'dashboard' | 'cashier' | 'transactions' | 'master' | 'reports' | 'settings', sub?: string) => void;
+  onOpenClosing?: () => void;
 }
 
-export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
+export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate, onOpenClosing }) => {
   const { sales, purchases, products, cashflows, settings } = useAppStore();
   const today = todayIso();
 
@@ -70,6 +72,14 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
           >
             <Package className="h-4 w-4" /> Input Pembelian
           </button>
+          {onOpenClosing && (
+            <button
+              onClick={onOpenClosing}
+              className="ui-btn flex min-h-[42px] items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 text-sm font-medium hover:border-[var(--accent-border)]"
+            >
+              <Calculator className="h-4 w-4" /> Tutup Kasir
+            </button>
+          )}
         </div>
       </div>
 
@@ -145,9 +155,14 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate }) => {
               <h2 className="flex items-center gap-2 text-sm font-bold text-amber-400">
                 <AlertTriangle className="h-4 w-4" /> Peringatan Stok Menipis ({stats.lowStock.length})
               </h2>
-              <button onClick={() => onNavigate('master', 'barang')} className="text-xs text-[var(--accent-primary)] hover:underline">
-                Kelola
-              </button>
+              <div className="flex items-center gap-2.5 text-xs">
+                <button onClick={() => onNavigate('transactions', 'pembelian')} className="font-semibold text-emerald-500 hover:underline">
+                  Restok Cepat (PO)
+                </button>
+                <button onClick={() => onNavigate('master', 'barang')} className="text-[var(--accent-primary)] hover:underline">
+                  Kelola
+                </button>
+              </div>
             </div>
             <div className="space-y-2">
               {stats.lowStock.slice(0, 4).map((p) => (

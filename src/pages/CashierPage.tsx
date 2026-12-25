@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Barcode,
+  CheckCircle2,
   CreditCard,
   Minus,
   PauseCircle,
@@ -25,8 +26,9 @@ import {
   soundError,
   soundSuccess,
   todayIso,
-  triggerPrint,
 } from '../lib/format';
+import { printSaleReceipt } from '../lib/receipt';
+import { calcCartTotals, calcEarnedPoints, calcLineItem } from '../lib/pricing';
 import { useAppStore } from '../store/useAppStore';
 import { useUiStore } from '../components/UiFeedback';
 import { MoneyInput } from '../components/MoneyInput';
@@ -43,6 +45,7 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
     customers,
     salesPeople,
     pendingBills,
+    promos,
     lastPrintedSale,
     updateSettings,
     createSale,
@@ -67,6 +70,7 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
   const [nhari, setNhari] = useState(14);
   const [diskonPersen, setDiskonPersen] = useState(0);
   const [diskonNominalInput, setDiskonNominalInput] = useState(0);
+  const [poinDipakai, setPoinDipakai] = useState(0);
   const [bayarInput, setBayarInput] = useState('');
 
   // Split payment state
@@ -82,9 +86,26 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
   const [showPendingModal, setShowPendingModal] = useState(false);
   const [showPayModal, setShowPayModal] = useState(false);
   const [shake, setShake] = useState(false);
+  const [completedSaleFeedback, setCompletedSaleFeedback] = useState<{
+    faktur: string;
+    total: number;
+    bayar: number;
+    kembali: number;
+    metodeBayar: PayMethod;
+    printed: boolean;
+    printStatus: 'idle' | 'printing' | 'printed' | 'error';
+    printMessage?: string;
+  } | null>(null);
+
+  const closeCompletedFeedback = () => {
+    setCompletedSaleFeedback(null);
+    setTimeout(() => codeRef.current?.focus(), 0);
+  };
 
   const codeRef = useRef<HTMLInputElement>(null);
   const scanBufferRef = useRef({ buf: '', lastTime: 0 });
+  const pickerItemRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const keyboardNavigatingRef = useRef(false);
 
   const categories = useMemo(
     () => ['Semua', ...Array.from(new Set(products.map((p) => p.kategori)))],
@@ -100,13 +121,39 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
       .slice(0, 6);
   }, [products, codeInput]);
 
+  const selectedCustomer = useMemo(
+    () => customers.find((c) => c.nama === pelanggan),
+    [customers, pelanggan]
+  );
+  const isMember = selectedCustomer?.kategori === 'Member' || selectedCustomer?.kategori === 'Reseller';
+  const isNamedCustomer = Boolean(selectedCustomer && selectedCustomer.kategori !== 'Umum');
+  const maxRedeemPoints = settings.poinAktif !== false && isNamedCustomer ? selectedCustomer?.poin || 0 : 0;
+  const effectivePoinDipakai = Math.min(maxRedeemPoints, Math.max(0, poinDipakai));
+
   const totalPcs = useMemo(() => items.reduce((a, b) => a + b.qty, 0), [items]);
-  const subtotal = useMemo(() => items.reduce((a, b) => a + b.total, 0), [items]);
-  const diskonPersenNom = Math.round((subtotal * diskonPersen) / 100);
-  const totalDiskonGlobal = Math.min(subtotal, diskonPersenNom + diskonNominalInput);
-  const afterDisc = Math.max(0, subtotal - totalDiskonGlobal);
-  const pajakNominal = settings.pajakAktif ? Math.round((afterDisc * settings.pajakPersen) / 100) : 0;
-  const grandTotal = afterDisc + pajakNominal;
+  const {
+    subtotal,
+    totalDiskonGlobal,
+    potonganPoin,
+    pajakNominal,
+    grandTotal,
+  } = useMemo(
+    () =>
+      calcCartTotals({
+        items,
+        diskonPersen,
+        diskonNominalInput,
+        pajakAktif: settings.pajakAktif,
+        pajakPersen: settings.pajakPersen,
+        poinDipakai: effectivePoinDipakai,
+        nilaiTukarPoin: settings.nilaiTukarPoin ?? 100,
+      }),
+    [items, diskonPersen, diskonNominalInput, settings.pajakAktif, settings.pajakPersen, effectivePoinDipakai, settings.nilaiTukarPoin]
+  );
+  const earnedPoints = useMemo(
+    () => calcEarnedPoints(grandTotal, settings.poinPerRupiah ?? 10000, settings.poinAktif !== false, isNamedCustomer),
+    [grandTotal, settings.poinPerRupiah, settings.poinAktif, isNamedCustomer]
+  );
 
   const bayarNum =
     jenisBayar === 'Kredit'
@@ -125,11 +172,73 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
     return Array.from(s).slice(0, 4);
   }, [grandTotal]);
 
-  const calcItemUnitAndTotal = (p: Product, qty: number, discPct: number, discNom = 0) => {
-    const isGrosir = Boolean(p.hargaGrosir && p.minQtyGrosir && qty >= p.minQtyGrosir);
-    const unitPrice = isGrosir && p.hargaGrosir ? p.hargaGrosir : p.hargaJual;
-    const netLine = Math.max(0, Math.round(unitPrice * (1 - discPct / 100) * qty - discNom));
-    return { unitPrice, isGrosir, total: netLine };
+  const calcItemUnitAndTotal = (
+    p: Product,
+    qty: number,
+    discPct: number,
+    discNom = 0,
+    unitMode: 'kecil' | 'besar' = 'kecil'
+  ) =>
+    calcLineItem({
+      product: p,
+      qty,
+      unitMode,
+      manualDiscPct: discPct,
+      manualDiscNom: discNom,
+      activePromos: promos,
+      isMember,
+      today: tanggal,
+    });
+
+  // Re-price items when customer membership or promo rules change
+  useEffect(() => {
+    setItems((prev) => {
+      if (prev.length === 0) return prev;
+      return prev.map((x) => {
+        const prod = products.find((p) => p.id === x.productId);
+        if (!prod) return x;
+        const r = calcItemUnitAndTotal(prod, x.qty, x.diskonPersen, x.diskonNominal || 0, x.unitMode || 'kecil');
+        return {
+          ...x,
+          satuan: r.unitLabel,
+          hargaJual: r.unitPrice,
+          isGrosir: r.isGrosir,
+          unitMultiplier: r.unitMultiplier,
+          promoLabel: r.promoLabel,
+          promoDiscount: r.promoDiscount,
+          total: r.total,
+        };
+      });
+    });
+    if (!isNamedCustomer) setPoinDipakai(0);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pelanggan, promos, isMember]);
+
+  const toggleItemUnitMode = (productId: string) => {
+    const prod = products.find((p) => p.id === productId);
+    if (!prod || !prod.satuanBesar || !prod.isiSatuanBesar) return;
+    setItems((prev) =>
+      prev.map((x) => {
+        if (x.productId !== productId) return x;
+        const nextMode: 'kecil' | 'besar' = x.unitMode === 'besar' ? 'kecil' : 'besar';
+        const mult = nextMode === 'besar' ? prod.isiSatuanBesar || 1 : 1;
+        const maxAllowed = Math.max(1, Math.floor(prod.stok / mult));
+        const nextQty = Math.min(x.qty, maxAllowed);
+        const r = calcItemUnitAndTotal(prod, nextQty, x.diskonPersen, x.diskonNominal || 0, nextMode);
+        return {
+          ...x,
+          qty: nextQty,
+          unitMode: nextMode,
+          unitMultiplier: r.unitMultiplier,
+          satuan: r.unitLabel,
+          hargaJual: r.unitPrice,
+          isGrosir: r.isGrosir,
+          promoLabel: r.promoLabel,
+          promoDiscount: r.promoDiscount,
+          total: r.total,
+        };
+      })
+    );
   };
 
   const addProductToCart = (p: Product, qty = 1) => {
@@ -144,34 +253,53 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
     setItems((prev) => {
       const existing = prev.find((i) => i.productId === p.id);
       if (existing) {
-        const nextQty = Math.min(p.stok, existing.qty + qty);
-        const { unitPrice, isGrosir, total } = calcItemUnitAndTotal(
+        const mult = existing.unitMultiplier || 1;
+        const maxQty = Math.max(1, Math.floor(p.stok / mult));
+        const nextQty = Math.min(maxQty, existing.qty + qty);
+        const r = calcItemUnitAndTotal(
           p,
           nextQty,
           existing.diskonPersen,
-          existing.diskonNominal || 0
+          existing.diskonNominal || 0,
+          existing.unitMode || 'kecil'
         );
         return prev.map((i) =>
-          i.productId === p.id ? { ...i, qty: nextQty, hargaJual: unitPrice, isGrosir, total } : i
+          i.productId === p.id
+            ? {
+                ...i,
+                qty: nextQty,
+                satuan: r.unitLabel,
+                hargaJual: r.unitPrice,
+                isGrosir: r.isGrosir,
+                unitMultiplier: r.unitMultiplier,
+                promoLabel: r.promoLabel,
+                promoDiscount: r.promoDiscount,
+                total: r.total,
+              }
+            : i
         );
       }
       const nextQty = Math.min(p.stok, qty);
       const disc = p.diskonPersen || 0;
-      const { unitPrice, isGrosir, total } = calcItemUnitAndTotal(p, nextQty, disc, 0);
+      const r = calcItemUnitAndTotal(p, nextQty, disc, 0, 'kecil');
       return [
         {
           productId: p.id,
           kode: p.kode,
           nama: p.nama,
-          satuan: p.satuan,
+          satuan: r.unitLabel,
           qty: nextQty,
           hargaBeli: p.hargaBeli,
-          hargaJual: unitPrice,
+          hargaJual: r.unitPrice,
           diskonPersen: disc,
           diskonNominal: 0,
           catatan: '',
-          isGrosir,
-          total,
+          isGrosir: r.isGrosir,
+          unitMode: 'kecil',
+          unitMultiplier: r.unitMultiplier,
+          promoLabel: r.promoLabel,
+          promoDiscount: r.promoDiscount,
+          total: r.total,
         },
         ...prev,
       ];
@@ -185,12 +313,24 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
       setItems((prev) => prev.filter((x) => x.productId !== productId));
       return;
     }
-    const nextQty = Math.min(prod.stok, nextQtyRaw);
     setItems((prev) =>
       prev.map((x) => {
         if (x.productId !== productId) return x;
-        const { unitPrice, isGrosir, total } = calcItemUnitAndTotal(prod, nextQty, x.diskonPersen, x.diskonNominal || 0);
-        return { ...x, qty: nextQty, hargaJual: unitPrice, isGrosir, total };
+        const mult = x.unitMultiplier || 1;
+        const maxQty = Math.max(1, Math.floor(prod.stok / mult));
+        const nextQty = Math.min(maxQty, nextQtyRaw);
+        const r = calcItemUnitAndTotal(prod, nextQty, x.diskonPersen, x.diskonNominal || 0, x.unitMode || 'kecil');
+        return {
+          ...x,
+          qty: nextQty,
+          satuan: r.unitLabel,
+          hargaJual: r.unitPrice,
+          isGrosir: r.isGrosir,
+          unitMultiplier: r.unitMultiplier,
+          promoLabel: r.promoLabel,
+          promoDiscount: r.promoDiscount,
+          total: r.total,
+        };
       })
     );
   };
@@ -221,6 +361,7 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
   const handleCodeSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!codeInput.trim()) {
+      setPickerIdx(0);
       setShowProductPicker(true);
       return;
     }
@@ -237,6 +378,7 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
       setTimeout(() => setShake(false), 250);
       setPickerQuery(codeInput.trim());
       setShowSuggest(false);
+      setPickerIdx(0);
       setShowProductPicker(true);
     }
   };
@@ -244,7 +386,7 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
   // Global Barcode Scanner Listener
   useEffect(() => {
     const onGlobalKey = (e: KeyboardEvent) => {
-      if (showPayModal || showProductPicker || showPendingModal) return;
+      if (showPayModal || showProductPicker || showPendingModal || completedSaleFeedback) return;
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
@@ -282,6 +424,7 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
     setMetodeBayar('Tunai');
     setDiskonPersen(0);
     setDiskonNominalInput(0);
+    setPoinDipakai(0);
     setBayarInput('');
     setSplitCash('');
     setSplitAmount2('');
@@ -360,17 +503,55 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
       bayar: paid,
       kembali: Math.max(0, paid - grandTotal),
       terbayar: jenisBayar === 'Kredit' ? 0 : grandTotal,
+      poinDipakai: effectivePoinDipakai > 0 ? effectivePoinDipakai : undefined,
+      potonganPoin: potonganPoin > 0 ? potonganPoin : undefined,
+      poinDidapat: earnedPoints > 0 ? earnedPoints : undefined,
       status: jenisBayar === 'Kredit' ? 'Belum Lunas' : 'Lunas',
     });
 
     soundSuccess();
     setShowPayModal(false);
-    toast(`Transaksi ${sale.faktur} berhasil disimpan!`);
+    resetTransaction();
+    setCompletedSaleFeedback({
+      faktur: sale.faktur,
+      total: sale.total,
+      bayar: sale.bayar,
+      kembali: sale.kembali,
+      metodeBayar: sale.metodeBayar,
+      printed: shouldPrint,
+      printStatus: shouldPrint ? 'printing' : 'idle',
+      printMessage: shouldPrint ? 'Mengirim struk ke printer...' : 'Transaksi berhasil disimpan',
+    });
     if (shouldPrint) {
       setLastPrintedSale(sale);
-      triggerPrint('receipt');
+      void printSaleReceipt(sale, settings)
+        .then((res) => {
+          setCompletedSaleFeedback((prev) =>
+            prev && prev.faktur === sale.faktur
+              ? {
+                  ...prev,
+                  printStatus: 'printed',
+                  printMessage:
+                    res.mode === 'silent'
+                      ? `Struk tercetak otomatis (${res.printer || 'Default Printer'})`
+                      : 'Dialog cetak struk dibuka',
+                }
+              : prev
+          );
+        })
+        .catch((err) => {
+          setCompletedSaleFeedback((prev) =>
+            prev && prev.faktur === sale.faktur
+              ? {
+                  ...prev,
+                  printStatus: 'error',
+                  printMessage: `Gagal cetak: ${String(err)}`,
+                }
+              : prev
+          );
+          toast(`Gagal cetak otomatis: ${String(err)}`, 'error');
+        });
     }
-    resetTransaction();
   };
 
   const handlePending = () => {
@@ -389,6 +570,13 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (completedSaleFeedback) {
+        if (e.key === 'Enter' || e.key === 'Escape') {
+          e.preventDefault();
+          if (!e.repeat) closeCompletedFeedback();
+        }
+        return;
+      }
       if (e.key === 'F1') {
         e.preventDefault();
         setPickerIdx(0);
@@ -396,6 +584,7 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
       } else if (showProductPicker && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
         e.preventDefault();
         if (filteredPicker.length > 0) {
+          keyboardNavigatingRef.current = true;
           const dir = e.key === 'ArrowDown' ? 1 : -1;
           setPickerIdx((i) => (i + dir + filteredPicker.length) % filteredPicker.length);
         }
@@ -421,7 +610,11 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
       } else if (e.key === 'F4') {
         e.preventDefault();
         if (items.length > 0) handleSaveSale(true);
-        else if (lastPrintedSale) triggerPrint('receipt');
+        else if (lastPrintedSale) {
+          void printSaleReceipt(lastPrintedSale, settings).catch((err) =>
+            toast(`Gagal cetak otomatis: ${String(err)}`, 'error')
+          );
+        }
       } else if (e.key === 'F5') {
         e.preventDefault();
         resetTransaction();
@@ -451,6 +644,15 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
       return mCat && mQ;
     });
   }, [products, pickerQuery, pickerCat]);
+
+  useEffect(() => {
+    pickerItemRefs.current = pickerItemRefs.current.slice(0, filteredPicker.length);
+    if (!showProductPicker) return;
+    const el = pickerItemRefs.current[pickerIdx];
+    if (el) {
+      el.scrollIntoView({ block: 'nearest' });
+    }
+  }, [showProductPicker, pickerIdx, filteredPicker.length]);
 
   return (
     <div className="flex h-full flex-col bg-[var(--bg-canvas)] text-[var(--text-primary)]">
@@ -556,7 +758,10 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
 
               <button
                 type="button"
-                onClick={() => setShowProductPicker(true)}
+                onClick={() => {
+                  setPickerIdx(0);
+                  setShowProductPicker(true);
+                }}
                 className="ui-btn surface-card flex h-[54px] shrink-0 items-center gap-2 rounded-2xl px-4 text-sm font-semibold hover:border-[var(--accent-border)] hover:text-[var(--accent-primary)]"
               >
                 <Search className="h-4 w-4" />
@@ -650,17 +855,35 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
                             {idx + 1}
                           </td>
                           <td className="px-4 py-3.5">
-                            <div className="flex items-center gap-2">
+                            <div className="flex flex-wrap items-center gap-1.5">
                               <span className="font-semibold text-[var(--text-primary)]">{item.nama}</span>
                               {item.isGrosir && (
                                 <span className="rounded-md bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-bold text-[var(--accent-primary)]">
                                   GROSIR
                                 </span>
                               )}
+                              {item.promoLabel && (
+                                <span className="rounded-md bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-bold text-emerald-500">
+                                  {item.promoLabel}
+                                </span>
+                              )}
                             </div>
-                            <div className="font-mono-tabular mt-0.5 text-[11px] text-[var(--text-secondary)]">
-                              {item.kode} · {item.satuan}
-                              {prod ? ` · Sisa stok ${prod.stok}` : ''}
+                            <div className="font-mono-tabular mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
+                              <span>
+                                {item.kode} · {item.satuan}
+                                {item.unitMultiplier && item.unitMultiplier > 1 ? ` (${item.unitMultiplier} ${prod?.satuan || 'PCS'})` : ''}
+                                {prod ? ` · Sisa stok ${prod.stok}` : ''}
+                              </span>
+                              {prod?.satuanBesar && prod.isiSatuanBesar && prod.isiSatuanBesar > 1 && (
+                                <button
+                                  type="button"
+                                  onClick={() => toggleItemUnitMode(item.productId)}
+                                  className="rounded border border-[var(--accent-border)] bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-bold text-[var(--accent-primary)] hover:opacity-80"
+                                  title="Ganti satuan jual"
+                                >
+                                  {item.unitMode === 'besar' ? `Ubah ke ${prod.satuan}` : `Ubah ke ${prod.satuanBesar} (×${prod.isiSatuanBesar})`}
+                                </button>
+                              )}
                             </div>
                           </td>
                           <td className="px-4 py-3.5">
@@ -674,7 +897,7 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
                               <input
                                 type="number"
                                 min={1}
-                                max={prod?.stok ?? 9999}
+                                max={prod ? Math.max(1, Math.floor(prod.stok / (item.unitMultiplier || 1))) : 9999}
                                 value={item.qty}
                                 onChange={(e) => {
                                   const q = parseInt(e.target.value, 10);
@@ -705,13 +928,22 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
                                 setItems((prev) =>
                                   prev.map((x) => {
                                     if (x.productId !== item.productId) return x;
-                                    const { unitPrice, isGrosir, total } = calcItemUnitAndTotal(
+                                    const r = calcItemUnitAndTotal(
                                       prod,
                                       x.qty,
                                       d,
-                                      x.diskonNominal || 0
+                                      x.diskonNominal || 0,
+                                      x.unitMode || 'kecil'
                                     );
-                                    return { ...x, diskonPersen: d, hargaJual: unitPrice, isGrosir, total };
+                                    return {
+                                      ...x,
+                                      diskonPersen: d,
+                                      hargaJual: r.unitPrice,
+                                      isGrosir: r.isGrosir,
+                                      promoLabel: r.promoLabel,
+                                      promoDiscount: r.promoDiscount,
+                                      total: r.total,
+                                    };
                                   })
                                 );
                               }}
@@ -836,6 +1068,12 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
                     <span className="font-mono-tabular font-semibold">-{formatRp(totalDiskonGlobal)}</span>
                   </div>
                 )}
+                {potonganPoin > 0 && (
+                  <div className="flex justify-between text-emerald-500">
+                    <span>Potongan Poin ({effectivePoinDipakai})</span>
+                    <span className="font-mono-tabular font-semibold">-{formatRp(potonganPoin)}</span>
+                  </div>
+                )}
                 {pajakNominal > 0 && (
                   <div className="flex justify-between text-[var(--text-secondary)]">
                     <span>PPN ({settings.pajakPersen}%)</span>
@@ -858,7 +1096,14 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
                   <kbd className="font-mono-tabular text-[10px] text-[var(--text-secondary)]">F3</kbd>
                 </button>
                 <button
-                  onClick={() => (items.length > 0 ? handleSaveSale(true) : lastPrintedSale && triggerPrint('receipt'))}
+                  onClick={() => {
+                    if (items.length > 0) handleSaveSale(true);
+                    else if (lastPrintedSale) {
+                      void printSaleReceipt(lastPrintedSale, settings).catch((err) =>
+                        toast(`Gagal cetak otomatis: ${String(err)}`, 'error')
+                      );
+                    }
+                  }}
                   className="ui-btn flex h-11 items-center justify-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 text-xs font-semibold hover:border-[var(--accent-border)]"
                   title="Cetak Struk (F4)"
                 >
@@ -959,11 +1204,19 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
                 </button>
               ))}
             </div>
-            <div className="max-h-80 divide-y divide-[var(--border-subtle)] overflow-y-auto rounded-xl border border-[var(--border-subtle)]">
+            <div className="max-h-[52vh] scroll-py-1 divide-y divide-[var(--border-subtle)] overflow-y-auto rounded-xl border border-[var(--border-subtle)]">
               {filteredPicker.map((p, idx) => (
                 <button
                   key={p.id}
-                  onMouseEnter={() => setPickerIdx(idx)}
+                  ref={(el) => {
+                    pickerItemRefs.current[idx] = el;
+                  }}
+                  onMouseMove={() => {
+                    if (keyboardNavigatingRef.current) {
+                      keyboardNavigatingRef.current = false;
+                    }
+                    if (pickerIdx !== idx) setPickerIdx(idx);
+                  }}
                   onClick={() => {
                     addProductToCart(p, 1);
                     setShowProductPicker(false);
@@ -971,8 +1224,10 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
                     setPickerIdx(0);
                     codeRef.current?.focus();
                   }}
-                  className={`ui-btn flex w-full items-center justify-between px-4 py-3 text-left text-sm ${
-                    idx === pickerIdx ? 'bg-[var(--accent-soft)]' : 'hover:bg-[var(--accent-soft)]'
+                  className={`ui-btn flex w-full items-center justify-between border-l-[3px] px-4 py-3 text-left text-sm ${
+                    idx === pickerIdx
+                      ? 'border-l-[var(--accent-primary)] bg-[var(--accent-soft)]'
+                      : 'border-l-transparent hover:bg-[var(--accent-soft)]'
                   }`}
                 >
                   <div>
@@ -994,6 +1249,32 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
               {filteredPicker.length === 0 && (
                 <div className="py-10 text-center text-sm text-[var(--text-secondary)]">Barang tidak ditemukan.</div>
               )}
+            </div>
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]">
+              <span className="font-mono-tabular">
+                Menampilkan {filteredPicker.length} barang
+                {filteredPicker.length > 0 ? ` (${pickerIdx + 1}/${filteredPicker.length})` : ''}
+              </span>
+              <span className="flex items-center gap-2">
+                <span>
+                  <kbd className="font-mono-tabular rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--text-primary)]">
+                    &uarr;/&darr;
+                  </kbd>{' '}
+                  Pilih
+                </span>
+                <span>
+                  <kbd className="font-mono-tabular rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--text-primary)]">
+                    Enter
+                  </kbd>{' '}
+                  Tambah
+                </span>
+                <span>
+                  <kbd className="font-mono-tabular rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] text-[var(--text-primary)]">
+                    Esc
+                  </kbd>{' '}
+                  Tutup
+                </span>
+              </span>
             </div>
           </div>
         </div>
@@ -1044,13 +1325,51 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
             </div>
 
             <div className="mb-4 rounded-2xl border border-[var(--accent-border)] bg-[var(--accent-soft)] p-4">
-              <div className="text-xs font-semibold uppercase tracking-wider text-[var(--accent-primary)]">
-                Grand Total
+              <div className="flex items-center justify-between text-xs font-semibold uppercase tracking-wider text-[var(--accent-primary)]">
+                <span>Grand Total</span>
+                {earnedPoints > 0 && (
+                  <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-bold text-emerald-600 dark:text-emerald-400">
+                    +{earnedPoints} poin member
+                  </span>
+                )}
               </div>
               <div className="font-mono-tabular text-3xl font-bold text-[var(--accent-primary)]">
                 {formatRp(grandTotal)}
               </div>
+              {potonganPoin > 0 && (
+                <div className="mt-1 text-[11px] text-emerald-600 dark:text-emerald-400">
+                  Sudah termasuk potongan {effectivePoinDipakai} poin (-{formatRp(potonganPoin)})
+                </div>
+              )}
             </div>
+
+            {maxRedeemPoints > 0 && (
+              <div className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2.5 text-xs">
+                <div>
+                  <div className="font-semibold">Tukar Poin {pelanggan}</div>
+                  <div className="font-mono-tabular text-[11px] text-[var(--text-secondary)]">
+                    Tersedia {maxRedeemPoints} poin (= {formatRp(maxRedeemPoints * (settings.nilaiTukarPoin ?? 100))})
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="number"
+                    min={0}
+                    max={maxRedeemPoints}
+                    value={effectivePoinDipakai}
+                    onChange={(e) => setPoinDipakai(Math.min(maxRedeemPoints, Math.max(0, Number(e.target.value) || 0)))}
+                    className="font-mono-tabular w-20 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-center font-bold"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setPoinDipakai(effectivePoinDipakai > 0 ? 0 : maxRedeemPoints)}
+                    className="rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 py-1 font-semibold text-[var(--accent-primary)]"
+                  >
+                    {effectivePoinDipakai > 0 ? 'Batal' : 'Pakai Semua'}
+                  </button>
+                </div>
+              </div>
+            )}
 
             {jenisBayar === 'Tunai' && metodeBayar === 'Tunai' && (
               <>
@@ -1156,6 +1475,92 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
                 <Printer className="h-4 w-4" /> Bayar &amp; Cetak
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Completed Payment & Print Feedback Modal */}
+      {completedSaleFeedback && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
+          onClick={closeCompletedFeedback}
+        >
+          <div
+            className="surface-card animate-modal-enter w-full max-w-md rounded-2xl p-6 text-center"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mx-auto mb-3 flex h-14 w-14 items-center justify-center rounded-2xl border border-emerald-500/25 bg-emerald-500/10 text-emerald-500">
+              <CheckCircle2 className="h-8 w-8" />
+            </div>
+            <h3 className="text-xl font-bold">Pembayaran Berhasil!</h3>
+            <p className="font-mono-tabular mt-1 text-xs text-[var(--text-secondary)]">
+              {completedSaleFeedback.faktur} · {completedSaleFeedback.metodeBayar}
+            </p>
+
+            {completedSaleFeedback.kembali > 0 ? (
+              <div className="mt-5 space-y-3">
+                <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/10 p-4">
+                  <div className="text-xs font-bold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
+                    Kembalian
+                  </div>
+                  <div className="font-mono-tabular mt-1 text-4xl font-bold tracking-tight text-emerald-500">
+                    {formatRp(completedSaleFeedback.kembali)}
+                  </div>
+                </div>
+                <div className="space-y-1.5 rounded-xl bg-[var(--bg-elevated)]/80 px-4 py-3 text-sm">
+                  <div className="flex justify-between text-[var(--text-secondary)]">
+                    <span>Total Belanja</span>
+                    <span className="font-mono-tabular font-semibold text-[var(--text-primary)]">
+                      {formatRp(completedSaleFeedback.total)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between text-[var(--text-secondary)]">
+                    <span>Uang Diterima</span>
+                    <span className="font-mono-tabular font-semibold text-[var(--text-primary)]">
+                      {formatRp(completedSaleFeedback.bayar)}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="mt-5 rounded-2xl border border-[var(--accent-border)] bg-[var(--accent-soft)] p-4">
+                <div className="text-xs font-bold uppercase tracking-wider text-[var(--accent-primary)]">
+                  {completedSaleFeedback.metodeBayar === 'Kredit'
+                    ? 'Transaksi Kredit Dicatat'
+                    : completedSaleFeedback.metodeBayar === 'Tunai'
+                      ? 'Uang Pas — Lunas'
+                      : `Lunas via ${completedSaleFeedback.metodeBayar}`}
+                </div>
+                <div className="font-mono-tabular mt-1.5 text-2xl font-bold text-[var(--accent-primary)]">
+                  {formatRp(completedSaleFeedback.total)}
+                </div>
+              </div>
+            )}
+
+            {completedSaleFeedback.printed && completedSaleFeedback.printMessage && (
+              <div
+                className={`mt-4 inline-flex max-w-full items-center gap-2 rounded-full border px-3.5 py-1.5 text-xs font-medium ${
+                  completedSaleFeedback.printStatus === 'error'
+                    ? 'border-rose-500/30 bg-rose-500/10 text-rose-500'
+                    : completedSaleFeedback.printStatus === 'printed'
+                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                      : 'border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]'
+                }`}
+              >
+                <Printer className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">{completedSaleFeedback.printMessage}</span>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={closeCompletedFeedback}
+              className="btn-primary mt-6 flex h-12 w-full items-center justify-center gap-2 rounded-xl text-sm font-bold"
+              autoFocus
+            >
+              <span>Kembali ke Kasir</span>
+              <kbd className="font-mono-tabular rounded-md bg-white/20 px-2 py-0.5 text-[11px]">Enter</kbd>
+            </button>
           </div>
         </div>
       )}

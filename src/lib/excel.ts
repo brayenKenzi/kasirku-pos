@@ -1,4 +1,3 @@
-import ExcelJS from 'exceljs';
 import { todayIso } from './format';
 
 export type ExcelColumnType = 'text' | 'number' | 'currency' | 'percent';
@@ -30,6 +29,7 @@ const BORDER_COLOR = 'FFE2E8F0';
 const SLATE_TEXT = 'FF475569';
 
 export async function exportStyledExcel(opts: ExportExcelOptions): Promise<void> {
+  const { default: ExcelJS } = await import('exceljs');
   const wb = new ExcelJS.Workbook();
   wb.creator = opts.storeName || 'KasirKu';
   wb.created = new Date();

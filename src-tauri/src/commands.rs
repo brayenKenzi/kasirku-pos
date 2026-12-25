@@ -661,3 +661,471 @@ pub fn get_daily_report(state: State<AppState>, date: String) -> Result<DailyRep
         top_products,
     })
 }
+
+#[tauri::command]
+pub fn list_printers() -> Result<Vec<String>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let output = Command::new("powershell.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Add-Type -AssemblyName System.Drawing; [System.Drawing.Printing.PrinterSettings]::InstalledPrinters | ForEach-Object { $_ }",
+            ])
+            .output()
+            .map_err(|e| format!("Gagal membaca daftar printer: {}", e))?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let printers: Vec<String> = stdout
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        Ok(printers)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(Vec::new())
+    }
+}
+
+#[tauri::command]
+pub fn print_receipt_silent(
+    receipt_text: String,
+    printer_name: Option<String>,
+    paper_size: String,
+) -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::fs;
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let tmp_path = std::env::temp_dir().join("kasirku_receipt.txt");
+        fs::write(&tmp_path, receipt_text.as_bytes())
+            .map_err(|e| format!("Gagal menulis file sementara struk: {}", e))?;
+
+        let font_size = match paper_size.as_str() {
+            "58mm" => "7.5",
+            "80mm" => "8.5",
+            _ => "10",
+        };
+
+        let escaped_path = tmp_path.to_string_lossy().replace('\'', "''");
+        let set_printer_cmd = match printer_name.as_deref().map(str::trim) {
+            Some(name) if !name.is_empty() => {
+                let escaped = name.replace('\'', "''");
+                format!("$doc.PrinterSettings.PrinterName = '{}';", escaped)
+            }
+            _ => String::new(),
+        };
+
+        let ps_script = format!(
+            r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Drawing
+$lines = [System.IO.File]::ReadAllLines('{path}', [System.Text.Encoding]::UTF8)
+$script:lineIdx = 0
+$doc = New-Object System.Drawing.Printing.PrintDocument
+$doc.PrintController = New-Object System.Drawing.Printing.StandardPrintController
+$doc.DefaultPageSettings.Margins = New-Object System.Drawing.Printing.Margins(8, 8, 8, 8)
+{set_printer}
+if (-not $doc.PrinterSettings.IsValid) {{
+    throw ('Printer tidak ditemukan: ' + $doc.PrinterSettings.PrinterName)
+}}
+$font = New-Object System.Drawing.Font('Consolas', {font_size}, [System.Drawing.FontStyle]::Regular)
+$brush = [System.Drawing.Brushes]::Black
+$doc.add_PrintPage({{
+    param($sender, $e)
+    $lineHeight = $font.GetHeight($e.Graphics)
+    $y = $e.MarginBounds.Top
+    while ($script:lineIdx -lt $lines.Length) {{
+        $line = $lines[$script:lineIdx]
+        $e.Graphics.DrawString($line, $font, $brush, [float]$e.MarginBounds.Left, [float]$y)
+        $y += $lineHeight
+        $script:lineIdx++
+        if ($y + $lineHeight -gt $e.PageBounds.Bottom - 8) {{
+            $e.HasMorePages = ($script:lineIdx -lt $lines.Length)
+            return
+        }}
+    }}
+    $e.HasMorePages = $false
+}})
+$doc.Print()
+Write-Output $doc.PrinterSettings.PrinterName
+$font.Dispose()
+$doc.Dispose()
+"#,
+            path = escaped_path,
+            set_printer = set_printer_cmd,
+            font_size = font_size
+        );
+
+        let output = Command::new("powershell.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
+            .output()
+            .map_err(|e| format!("Gagal menjalankan proses cetak: {}", e))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                "Gagal mencetak ke printer default".to_string()
+            } else {
+                stderr
+            });
+        }
+
+        let used_printer = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        Ok(if used_printer.is_empty() {
+            "Default Printer".to_string()
+        } else {
+            used_printer
+        })
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (receipt_text, printer_name, paper_size);
+        Err("Silent print hanya didukung di Windows".to_string())
+    }
+}
+
+#[derive(serde::Serialize)]
+pub struct DiskBackupFile {
+    pub filename: String,
+    pub path: String,
+    pub size_kb: u64,
+    pub modified: String,
+}
+
+#[derive(serde::Serialize)]
+pub struct StorageInfo {
+    pub db_path: String,
+    pub db_size_kb: u64,
+    pub backup_dir: String,
+    pub backup_files: Vec<DiskBackupFile>,
+}
+
+#[tauri::command]
+pub fn kv_get(state: State<AppState>, key: String) -> Result<Option<String>, String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    let mut stmt = conn
+        .prepare("SELECT value FROM app_kv WHERE key = ?1")
+        .map_err(|e| e.to_string())?;
+    let mut rows = stmt
+        .query_map(params![key], |row| row.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    if let Some(res) = rows.next() {
+        Ok(Some(res.map_err(|e| e.to_string())?))
+    } else {
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+pub fn kv_set(state: State<AppState>, key: String, value: String) -> Result<(), String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    let now = chrono::Local::now().to_rfc3339();
+    conn.execute(
+        "INSERT INTO app_kv (key, value, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![key, value, now],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn kv_remove(state: State<AppState>, key: String) -> Result<(), String> {
+    let conn = state.db.lock().map_err(|e| e.to_string())?;
+    conn.execute("DELETE FROM app_kv WHERE key = ?1", params![key])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn resolve_backup_dir(app: &tauri::AppHandle, custom_dir: Option<&str>) -> Result<std::path::PathBuf, String> {
+    use tauri::Manager;
+    let dir = match custom_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(custom) => std::path::PathBuf::from(custom),
+        None => app
+            .path()
+            .document_dir()
+            .map(|d| d.join("KasirKu Backups"))
+            .or_else(|_| app.path().app_data_dir().map(|d| d.join("backups")))
+            .map_err(|e| format!("Gagal menentukan folder backup: {}", e))?,
+    };
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Gagal membuat folder backup: {}", e))?;
+    Ok(dir)
+}
+
+fn collect_backup_files(dir: &std::path::Path) -> Vec<DiskBackupFile> {
+    let mut files = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return files;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_json = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("json"))
+            .unwrap_or(false);
+        if !is_json {
+            continue;
+        }
+        let Some(filename) = path.file_name().and_then(|n| n.to_str()).map(|s| s.to_string()) else {
+            continue;
+        };
+        let meta = entry.metadata().ok();
+        let size_kb = meta.as_ref().map(|m| (m.len() / 1024).max(1)).unwrap_or(1);
+        let modified = meta
+            .and_then(|m| m.modified().ok())
+            .map(|t| {
+                let dt: chrono::DateTime<chrono::Local> = t.into();
+                dt.format("%Y-%m-%d %H:%M").to_string()
+            })
+            .unwrap_or_default();
+        files.push(DiskBackupFile {
+            filename,
+            path: path.to_string_lossy().to_string(),
+            size_kb,
+            modified,
+        });
+    }
+    files.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| b.filename.cmp(&a.filename)));
+    files
+}
+
+#[tauri::command]
+pub fn write_backup_file(
+    app: tauri::AppHandle,
+    filename: String,
+    content: String,
+    custom_dir: Option<String>,
+) -> Result<String, String> {
+    let clean_name = std::path::Path::new(&filename)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_"))
+        .ok_or_else(|| "Nama file backup tidak valid".to_string())?;
+    if !clean_name.to_lowercase().ends_with(".json") {
+        return Err("File backup harus berekstensi .json".to_string());
+    }
+
+    let dir = resolve_backup_dir(&app, custom_dir.as_deref())?;
+    let target_path = dir.join(&clean_name);
+    std::fs::write(&target_path, content.as_bytes())
+        .map_err(|e| format!("Gagal menyimpan backup ke disk: {}", e))?;
+
+    // Prune auto-backup files beyond newest 14
+    let mut auto_files: Vec<DiskBackupFile> = collect_backup_files(&dir)
+        .into_iter()
+        .filter(|f| f.filename.starts_with("KasirKu-auto-") && f.filename.to_lowercase().ends_with(".json"))
+        .collect();
+    if auto_files.len() > 14 {
+        for old in auto_files.drain(14..) {
+            let _ = std::fs::remove_file(old.path);
+        }
+    }
+
+    Ok(target_path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub fn list_backup_files(
+    app: tauri::AppHandle,
+    custom_dir: Option<String>,
+) -> Result<Vec<DiskBackupFile>, String> {
+    let dir = resolve_backup_dir(&app, custom_dir.as_deref())?;
+    Ok(collect_backup_files(&dir))
+}
+
+#[tauri::command]
+pub fn read_backup_file(path: String) -> Result<String, String> {
+    let p = std::path::Path::new(&path);
+    let is_json = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("json"))
+        .unwrap_or(false);
+    if !is_json {
+        return Err("Hanya file .json yang dapat di-restore".to_string());
+    }
+    std::fs::read_to_string(p).map_err(|e| format!("Gagal membaca file backup: {}", e))
+}
+
+#[tauri::command]
+pub fn get_storage_info(
+    app: tauri::AppHandle,
+    custom_dir: Option<String>,
+) -> Result<StorageInfo, String> {
+    use tauri::Manager;
+    let app_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Gagal membaca folder data aplikasi: {}", e))?;
+    let db_path = app_dir.join("pos_kasir.db");
+    let db_size_kb = std::fs::metadata(&db_path)
+        .map(|m| (m.len() / 1024).max(1))
+        .unwrap_or(0);
+    let backup_dir = resolve_backup_dir(&app, custom_dir.as_deref())?;
+    let backup_files = collect_backup_files(&backup_dir);
+    Ok(StorageInfo {
+        db_path: db_path.to_string_lossy().to_string(),
+        db_size_kb,
+        backup_dir: backup_dir.to_string_lossy().to_string(),
+        backup_files,
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn send_raw_to_printer_ps(read_bytes_expr: &str, printer_name: Option<&str>) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    let set_printer_expr = match printer_name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => format!("'{}'", name.replace('\'', "''")),
+        None => "(New-Object System.Drawing.Printing.PrinterSettings).PrinterName".to_string(),
+    };
+
+    let ps_script = format!(
+        r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Drawing
+$printerName = {set_printer}
+if ([string]::IsNullOrWhiteSpace($printerName)) {{
+    throw 'Default printer Windows belum diatur.'
+}}
+[byte[]]$bytes = {read_bytes}
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public class RawPrinterHelper {{
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]
+    public class DOCINFOA {{
+        [MarshalAs(UnmanagedType.LPStr)] public string pDocName;
+        [MarshalAs(UnmanagedType.LPStr)] public string pOutputFile;
+        [MarshalAs(UnmanagedType.LPStr)] public string pDataType;
+    }}
+    [DllImport("winspool.Drv", EntryPoint = "OpenPrinterA", SetLastError = true, CharSet = CharSet.Ansi, ExactSpelling = true)]
+    public static extern bool OpenPrinter(string szPrinter, out IntPtr hPrinter, IntPtr pd);
+    [DllImport("winspool.Drv", EntryPoint = "ClosePrinter", SetLastError = true, ExactSpelling = true)]
+    public static extern bool ClosePrinter(IntPtr hPrinter);
+    [DllImport("winspool.Drv", EntryPoint = "StartDocPrinterA", SetLastError = true, CharSet = CharSet.Ansi, ExactSpelling = true)]
+    public static extern bool StartDocPrinter(IntPtr hPrinter, int level, [In, MarshalAs(UnmanagedType.LPStruct)] DOCINFOA di);
+    [DllImport("winspool.Drv", EntryPoint = "EndDocPrinter", SetLastError = true, ExactSpelling = true)]
+    public static extern bool EndDocPrinter(IntPtr hPrinter);
+    [DllImport("winspool.Drv", EntryPoint = "StartPagePrinter", SetLastError = true, ExactSpelling = true)]
+    public static extern bool StartPagePrinter(IntPtr hPrinter);
+    [DllImport("winspool.Drv", EntryPoint = "EndPagePrinter", SetLastError = true, ExactSpelling = true)]
+    public static extern bool EndPagePrinter(IntPtr hPrinter);
+    [DllImport("winspool.Drv", EntryPoint = "WritePrinter", SetLastError = true, ExactSpelling = true)]
+    public static extern bool WritePrinter(IntPtr hPrinter, IntPtr pBytes, int dwCount, out int dwWritten);
+    public static void SendBytes(string printer, byte[] data) {{
+        IntPtr hPrinter;
+        if (!OpenPrinter(printer, out hPrinter, IntPtr.Zero)) {{
+            throw new Exception("Tidak dapat membuka printer: " + printer);
+        }}
+        try {{
+            var di = new DOCINFOA {{ pDocName = "KasirKu ESC/POS", pDataType = "RAW" }};
+            if (!StartDocPrinter(hPrinter, 1, di)) throw new Exception("StartDocPrinter gagal");
+            try {{
+                if (!StartPagePrinter(hPrinter)) throw new Exception("StartPagePrinter gagal");
+                try {{
+                    IntPtr ptr = Marshal.AllocCoTaskMem(data.Length);
+                    try {{
+                        Marshal.Copy(data, 0, ptr, data.Length);
+                        int written;
+                        if (!WritePrinter(hPrinter, ptr, data.Length, out written)) {{
+                            throw new Exception("WritePrinter gagal");
+                        }}
+                    }} finally {{ Marshal.FreeCoTaskMem(ptr); }}
+                }} finally {{ EndPagePrinter(hPrinter); }}
+            }} finally {{ EndDocPrinter(hPrinter); }}
+        }} finally {{ ClosePrinter(hPrinter); }}
+    }}
+}}
+"@
+[RawPrinterHelper]::SendBytes($printerName, $bytes)
+Write-Output $printerName
+"#,
+        set_printer = set_printer_expr,
+        read_bytes = read_bytes_expr
+    );
+
+    let output = Command::new("powershell.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
+        .output()
+        .map_err(|e| format!("Gagal mengirim RAW ESC/POS: {}", e))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "Gagal mencetak RAW ESC/POS ke printer".to_string()
+        } else {
+            stderr
+        });
+    }
+
+    let used = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    Ok(if used.is_empty() { "Default Printer".to_string() } else { used })
+}
+
+#[tauri::command]
+pub fn print_escpos_raw(
+    data_base64: String,
+    printer_name: Option<String>,
+) -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let tmp_path = std::env::temp_dir().join("kasirku_escpos.b64");
+        std::fs::write(&tmp_path, data_base64.trim().as_bytes())
+            .map_err(|e| format!("Gagal menulis file ESC/POS sementara: {}", e))?;
+        let escaped = tmp_path.to_string_lossy().replace('\'', "''");
+        let expr = format!(
+            "[System.Convert]::FromBase64String([System.IO.File]::ReadAllText('{}', [System.Text.Encoding]::ASCII))",
+            escaped
+        );
+        send_raw_to_printer_ps(&expr, printer_name.as_deref())
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (data_base64, printer_name);
+        Err("ESC/POS raw print hanya didukung di Windows".to_string())
+    }
+}
+
+#[tauri::command]
+pub fn open_cash_drawer(printer_name: Option<String>) -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    {
+        const DRAWER_KICK: [u8; 10] = [0x1B, 0x70, 0x00, 0x19, 0xFA, 0x1B, 0x70, 0x01, 0x19, 0xFA];
+        let tmp_path = std::env::temp_dir().join("kasirku_drawer.bin");
+        std::fs::write(&tmp_path, DRAWER_KICK)
+            .map_err(|e| format!("Gagal menulis perintah laci kas: {}", e))?;
+        let escaped = tmp_path.to_string_lossy().replace('\'', "''");
+        let expr = format!("[System.IO.File]::ReadAllBytes('{}')", escaped);
+        send_raw_to_printer_ps(&expr, printer_name.as_deref())
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = printer_name;
+        Err("Buka laci kas hanya didukung di Windows".to_string())
+    }
+}

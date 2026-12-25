@@ -73,6 +73,10 @@ export interface SaleItem {
   diskonNominal?: number;
   catatan?: string;
   isGrosir?: boolean;
+  unitMode?: 'kecil' | 'besar';
+  unitMultiplier?: number;
+  promoLabel?: string;
+  promoDiscount?: number;
   total: number;
 }
 
@@ -112,6 +116,9 @@ export interface Sale {
   kembali: number;
   terbayar: number;
   cicilan?: InstallmentPayment[];
+  poinDipakai?: number;
+  potonganPoin?: number;
+  poinDidapat?: number;
   status: 'Lunas' | 'Belum Lunas' | 'Retur';
   operator: string;
 }
@@ -142,6 +149,9 @@ export interface Purchase {
   bayar: number;
   terbayar: number;
   cicilan?: InstallmentPayment[];
+  poinDipakai?: number;
+  potonganPoin?: number;
+  poinDidapat?: number;
   status: 'Lunas' | 'Belum Lunas' | 'Retur';
   operator: string;
 }
@@ -223,6 +233,31 @@ export interface ShiftRecord {
   status: 'OPEN' | 'CLOSED';
 }
 
+export interface AuditLogEntry {
+  id: string;
+  tanggal: string;
+  waktu: string;
+  operator: string;
+  role: UserRole;
+  action: string;
+  target: string;
+  detail: string;
+  severity: 'info' | 'warning' | 'critical';
+}
+
+export interface PromoRule {
+  id: string;
+  nama: string;
+  tipe: 'buy_x_get_y' | 'percent_product' | 'percent_category' | 'member_discount';
+  target?: string;
+  minQty?: number;
+  bonusQty?: number;
+  diskonPersen?: number;
+  mulaiTanggal: string;
+  akhirTanggal: string;
+  aktif: boolean;
+}
+
 export interface StoreSettings {
   namaToko: string;
   alamat: string;
@@ -232,4 +267,13 @@ export interface StoreSettings {
   pajakAktif: boolean;
   pajakPersen: number;
   logoDataUrl?: string;
+  autoPrintSilent?: boolean;
+  printerName?: string;
+  printMode?: 'gdi' | 'escpos';
+  autoCutPaper?: boolean;
+  autoOpenDrawer?: boolean;
+  backupFolder?: string;
+  poinAktif?: boolean;
+  poinPerRupiah?: number;
+  nilaiTukarPoin?: number;
 }

@@ -13,7 +13,8 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
-import { addDaysIso, formatRp, soundSuccess, todayIso, triggerPrint } from '../lib/format';
+import { addDaysIso, formatRp, soundSuccess, todayIso } from '../lib/format';
+import { printSaleReceipt } from '../lib/receipt';
 import { exportStyledExcel, getDatePresetRange } from '../lib/excel';
 import { useAppStore } from '../store/useAppStore';
 import { useUiStore } from '../components/UiFeedback';
@@ -467,7 +468,22 @@ export const TransactionsPage: React.FC<TransactionsPageProps> = ({ initialSub, 
                   <td className="px-4 py-2.5">
                     <div className="flex justify-center gap-1.5">
                       <button onClick={() => setDetailSale(s)} title="Detail" className="rounded p-1 hover:bg-[var(--bg-elevated)]"><Eye className="h-3.5 w-3.5" /></button>
-                      <button onClick={() => { setLastPrintedSale(s); triggerPrint('receipt'); }} title="Cetak" className="rounded p-1 hover:bg-[var(--bg-elevated)]"><Printer className="h-3.5 w-3.5" /></button>
+                      <button
+                        onClick={() => {
+                          setLastPrintedSale(s);
+                          void printSaleReceipt(s, settings)
+                            .then((res) => {
+                              if (res.mode === 'silent') {
+                                toast(`Struk dicetak otomatis ke ${res.printer || 'Default Printer'}`, 'info');
+                              }
+                            })
+                            .catch((err) => toast(`Gagal cetak otomatis: ${String(err)}`, 'error'));
+                        }}
+                        title="Cetak"
+                        className="rounded p-1 hover:bg-[var(--bg-elevated)]"
+                      >
+                        <Printer className="h-3.5 w-3.5" />
+                      </button>
                       {s.status !== 'Retur' && (
                         <button
                           onClick={async () => {

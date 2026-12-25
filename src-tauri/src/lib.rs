@@ -42,6 +42,17 @@ pub fn run() {
             commands::list_transactions,
             commands::void_transaction,
             commands::get_daily_report,
+            commands::list_printers,
+            commands::print_receipt_silent,
+            commands::kv_get,
+            commands::kv_set,
+            commands::kv_remove,
+            commands::get_storage_info,
+            commands::write_backup_file,
+            commands::list_backup_files,
+            commands::read_backup_file,
+            commands::print_escpos_raw,
+            commands::open_cash_drawer,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -1,6 +1,7 @@
 import { create } from 'zustand';
-import { persist } from 'zustand/middleware';
+import { createJSONStorage, persist } from 'zustand/middleware';
 import type {
+  AuditLogEntry,
   CashflowEntry,
   Customer,
   Employee,
@@ -8,6 +9,7 @@ import type {
   OpnameRecord,
   PendingBill,
   Product,
+  PromoRule,
   Purchase,
   Sale,
   SalesPerson,
@@ -15,8 +17,11 @@ import type {
   StockMovement,
   StoreSettings,
   Supplier,
+  UserRole,
 } from '../types/pos';
 import { addDaysIso, genFaktur, nowTime, todayIso } from '../lib/format';
+import { hashPin, isHashedPin, verifyPin } from '../lib/security';
+import { hybridStorage, isTauriDesktop, writeDesktopBackupFile } from '../lib/storage';
 
 interface AppState {
   theme: 'dark' | 'light';
@@ -39,7 +44,15 @@ interface AppState {
   stockMovements: StockMovement[];
   opnameRecords: OpnameRecord[];
   pendingBills: PendingBill[];
+  auditLogs: AuditLogEntry[];
+  promos: PromoRule[];
   lastPrintedSale: Sale | null;
+
+  logAudit: (action: string, target: string, detail: string, severity?: 'info' | 'warning' | 'critical') => void;
+  addPromo: (p: Omit<PromoRule, 'id'>) => void;
+  updatePromo: (id: string, patch: Partial<PromoRule>) => void;
+  deletePromo: (id: string) => void;
+  recordDailyClosing: (payload: { openingCash: number; closingCash: number; notes?: string }) => ShiftRecord;
 
   toggleTheme: () => void;
   login: (userId: string, pin: string) => Employee | null;
@@ -114,9 +127,32 @@ const seedProducts: Product[] = [
 ];
 
 const seedEmployees: Employee[] = [
-  { id: 'emp-1', username: 'Master', nama: 'Master / Owner', pin: '123456', role: 'Master', aktif: true },
-  { id: 'emp-2', username: 'Rina', nama: 'Rina (Supervisor)', pin: '111111', role: 'Supervisor', aktif: true },
-  { id: 'emp-3', username: 'Budi', nama: 'Budi (Kasir)', pin: '000000', role: 'Kasir', aktif: true },
+  { id: 'emp-1', username: 'Master', nama: 'Master / Owner', pin: hashPin('123456'), role: 'Master', aktif: true },
+  { id: 'emp-2', username: 'Rina', nama: 'Rina (Supervisor)', pin: hashPin('111111'), role: 'Supervisor', aktif: true },
+  { id: 'emp-3', username: 'Budi', nama: 'Budi (Kasir)', pin: hashPin('000000'), role: 'Kasir', aktif: true },
+];
+
+const seedPromos: PromoRule[] = [
+  {
+    id: 'promo-1',
+    nama: 'Diskon Member 5%',
+    tipe: 'member_discount',
+    diskonPersen: 5,
+    mulaiTanggal: todayIso(),
+    akhirTanggal: addDaysIso(365),
+    aktif: false,
+  },
+  {
+    id: 'promo-2',
+    nama: 'Beli 2 Gratis 1 Kopi Susu',
+    tipe: 'buy_x_get_y',
+    target: '8991001004',
+    minQty: 2,
+    bonusQty: 1,
+    mulaiTanggal: todayIso(),
+    akhirTanggal: addDaysIso(90),
+    aktif: false,
+  },
 ];
 
 const seedSuppliers: Supplier[] = [
@@ -195,6 +231,15 @@ export const useAppStore = create<AppState>()(
         ukuranKertas: '58mm',
         pajakAktif: false,
         pajakPersen: 11,
+        autoPrintSilent: true,
+        printerName: '',
+        printMode: 'gdi',
+        autoCutPaper: true,
+        autoOpenDrawer: false,
+        backupFolder: '',
+        poinAktif: true,
+        poinPerRupiah: 10000,
+        nilaiTukarPoin: 100,
       },
       categories: [
         'MAKANAN',
@@ -224,9 +269,66 @@ export const useAppStore = create<AppState>()(
       stockMovements: [],
       opnameRecords: [],
       pendingBills: [],
+      auditLogs: [],
+      promos: seedPromos,
       lastPrintedSale: seedSales[0],
       autoBackups: [],
       lastAutoBackupDate: null,
+
+      logAudit: (action, target, detail, severity = 'info') => {
+        const user = get().currentUser;
+        const entry: AuditLogEntry = {
+          id: `aud-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          tanggal: todayIso(),
+          waktu: nowTime(),
+          operator: user?.nama || 'System',
+          role: (user?.role || 'Master') as UserRole,
+          action,
+          target,
+          detail,
+          severity,
+        };
+        set((s) => ({ auditLogs: [entry, ...s.auditLogs].slice(0, 1000) }));
+      },
+
+      addPromo: (p) => {
+        set((s) => ({ promos: [{ ...p, id: `promo-${Date.now()}` }, ...s.promos] }));
+        get().logAudit('TAMBAH_PROMO', p.nama, `Tipe: ${p.tipe}`, 'info');
+      },
+      updatePromo: (id, patch) =>
+        set((s) => ({ promos: s.promos.map((p) => (p.id === id ? { ...p, ...patch } : p)) })),
+      deletePromo: (id) => {
+        const target = get().promos.find((p) => p.id === id);
+        set((s) => ({ promos: s.promos.filter((p) => p.id !== id) }));
+        if (target) get().logAudit('HAPUS_PROMO', target.nama, `Menghapus aturan promo`, 'warning');
+      },
+
+      recordDailyClosing: ({ openingCash, closingCash, notes }) => {
+        const { currentUser, cashflows, shifts } = get();
+        const todayStr = todayIso();
+        const todayIn = cashflows.filter((c) => c.tanggal === todayStr).reduce((a, b) => a + b.pemasukan, 0);
+        const todayOut = cashflows.filter((c) => c.tanggal === todayStr).reduce((a, b) => a + b.pengeluaran, 0);
+        const expectedCash = openingCash + todayIn - todayOut;
+        const record: ShiftRecord = {
+          id: `zrep-${Date.now()}`,
+          operator: currentUser?.nama || 'Master',
+          openedAt: `${todayStr} 00:00`,
+          closedAt: `${todayStr} ${nowTime()}`,
+          openingCash,
+          closingCash,
+          expectedCash,
+          diff: closingCash - expectedCash,
+          status: 'CLOSED',
+        };
+        set({ shifts: [record, ...shifts] });
+        get().logAudit(
+          'TUTUP_KASIR',
+          todayStr,
+          `Modal: ${openingCash}, Fisik: ${closingCash}, Selisih: ${record.diff}${notes ? ` (${notes})` : ''}`,
+          record.diff !== 0 ? 'warning' : 'info'
+        );
+        return record;
+      },
 
       toggleTheme: () =>
         set((s) => {
@@ -238,17 +340,29 @@ export const useAppStore = create<AppState>()(
         }),
 
       login: (userId, pin) => {
-        const user = get().employees.find((e) => e.id === userId && e.pin === pin && e.aktif);
+        const user = get().employees.find((e) => e.id === userId && e.aktif && verifyPin(pin, e.pin));
         if (!user) return null;
-        set({ currentUser: user });
-        return user;
+        // Auto-migrate legacy plaintext PIN to SHA-256 hash on login
+        const upgradedUser = isHashedPin(user.pin) ? user : { ...user, pin: hashPin(pin) };
+        set((s) => ({
+          currentUser: upgradedUser,
+          employees: isHashedPin(user.pin)
+            ? s.employees
+            : s.employees.map((e) => (e.id === user.id ? upgradedUser : e)),
+        }));
+        get().logAudit('LOGIN', upgradedUser.nama, `Masuk sebagai ${upgradedUser.role}`, 'info');
+        return upgradedUser;
       },
 
-      logout: () => set({ currentUser: null }),
+      logout: () => {
+        const prev = get().currentUser;
+        if (prev) get().logAudit('LOGOUT', prev.nama, 'Mengunci layar aplikasi', 'info');
+        set({ currentUser: null });
+      },
 
       verifySupervisorPin: (pin) => {
         const found = get().employees.find(
-          (e) => e.pin === pin && e.aktif && (e.role === 'Master' || e.role === 'Supervisor')
+          (e) => e.aktif && (e.role === 'Master' || e.role === 'Supervisor') && verifyPin(pin, e.pin)
         );
         return found || null;
       },
@@ -305,10 +419,31 @@ export const useAppStore = create<AppState>()(
         return created;
       },
 
-      updateProduct: (id, patch) =>
-        set((s) => ({ products: s.products.map((p) => (p.id === id ? { ...p, ...patch } : p)) })),
+      updateProduct: (id, patch) => {
+        const prev = get().products.find((p) => p.id === id);
+        set((s) => ({ products: s.products.map((p) => (p.id === id ? { ...p, ...patch } : p)) }));
+        if (prev) {
+          const priceChanged =
+            (patch.hargaJual !== undefined && patch.hargaJual !== prev.hargaJual) ||
+            (patch.hargaBeli !== undefined && patch.hargaBeli !== prev.hargaBeli);
+          get().logAudit(
+            priceChanged ? 'UBAH_HARGA' : 'EDIT_BARANG',
+            `${prev.kode} - ${prev.nama}`,
+            priceChanged
+              ? `Harga jual ${prev.hargaJual} -> ${patch.hargaJual ?? prev.hargaJual}, beli ${prev.hargaBeli} -> ${patch.hargaBeli ?? prev.hargaBeli}`
+              : 'Data barang diperbarui',
+            priceChanged ? 'warning' : 'info'
+          );
+        }
+      },
 
-      deleteProduct: (id) => set((s) => ({ products: s.products.filter((p) => p.id !== id) })),
+      deleteProduct: (id) => {
+        const prev = get().products.find((p) => p.id === id);
+        set((s) => ({ products: s.products.filter((p) => p.id !== id) }));
+        if (prev) {
+          get().logAudit('HAPUS_BARANG', `${prev.kode} - ${prev.nama}`, `Stok terakhir: ${prev.stok}`, 'critical');
+        }
+      },
 
       importProductsBulk: (rows) => {
         const existingCodes = new Set(get().products.map((p) => p.kode.toLowerCase()));
@@ -380,10 +515,24 @@ export const useAppStore = create<AppState>()(
         set((s) => ({ salesPeople: s.salesPeople.map((x) => (x.id === id ? { ...x, ...patch } : x)) })),
       deleteSalesPerson: (id) => set((s) => ({ salesPeople: s.salesPeople.filter((x) => x.id !== id) })),
 
-      addEmployee: (emp) => set((s) => ({ employees: [...s.employees, { ...emp, id: `emp-${Date.now()}` }] })),
-      updateEmployee: (id, patch) =>
-        set((s) => ({ employees: s.employees.map((x) => (x.id === id ? { ...x, ...patch } : x)) })),
-      deleteEmployee: (id) => set((s) => ({ employees: s.employees.filter((x) => x.id !== id) })),
+      addEmployee: (emp) => {
+        const hashed = { ...emp, id: `emp-${Date.now()}`, pin: hashPin(emp.pin) };
+        set((s) => ({ employees: [...s.employees, hashed] }));
+        get().logAudit('TAMBAH_OPERATOR', emp.nama, `Role: ${emp.role}`, 'warning');
+      },
+      updateEmployee: (id, patch) => {
+        const nextPatch = patch.pin ? { ...patch, pin: hashPin(patch.pin) } : patch;
+        const prev = get().employees.find((x) => x.id === id);
+        set((s) => ({ employees: s.employees.map((x) => (x.id === id ? { ...x, ...nextPatch } : x)) }));
+        if (prev) {
+          get().logAudit('EDIT_OPERATOR', prev.nama, patch.pin ? 'PIN & akses diperbarui' : 'Data/akses diperbarui', 'warning');
+        }
+      },
+      deleteEmployee: (id) => {
+        const prev = get().employees.find((x) => x.id === id);
+        set((s) => ({ employees: s.employees.filter((x) => x.id !== id) }));
+        if (prev) get().logAudit('HAPUS_OPERATOR', prev.nama, `Role: ${prev.role}`, 'critical');
+      },
 
       createSale: (payload) => {
         const operator = get().currentUser?.nama || 'Master';
@@ -403,7 +552,8 @@ export const useAppStore = create<AppState>()(
           const updatedProducts = s.products.map((p) => {
             const found = sale.items.find((i) => i.productId === p.id);
             if (!found) return p;
-            const stokAkhir = Math.max(0, p.stok - found.qty);
+            const stockDelta = found.qty * (found.unitMultiplier || 1);
+            const stokAkhir = Math.max(0, p.stok - stockDelta);
             newMovements.push({
               id: `sm-${Date.now()}-${p.id}`,
               tanggal,
@@ -412,10 +562,10 @@ export const useAppStore = create<AppState>()(
               kode: p.kode,
               nama: p.nama,
               tipe: 'Penjualan',
-              qtyDelta: -found.qty,
+              qtyDelta: -stockDelta,
               stokAkhir,
               faktur: sale.faktur,
-              keterangan: `Pelanggan: ${sale.pelanggan}`,
+              keterangan: `Pelanggan: ${sale.pelanggan}${found.unitMultiplier && found.unitMultiplier > 1 ? ` (${found.qty} ${found.satuan})` : ''}`,
               operator,
             });
             return { ...p, stok: stokAkhir };
@@ -440,9 +590,17 @@ export const useAppStore = create<AppState>()(
                 ]
               : s.cashflows;
 
+          const poinPerRp = s.settings.poinPerRupiah || 10000;
+          const earned =
+            sale.poinDidapat !== undefined
+              ? sale.poinDidapat
+              : s.settings.poinAktif !== false && sale.pelanggan !== 'Umum'
+                ? Math.floor(sale.total / poinPerRp)
+                : 0;
+          const redeemed = sale.poinDipakai || 0;
           const updatedCustomers = s.customers.map((c) =>
             c.nama === sale.pelanggan && c.kategori !== 'Umum'
-              ? { ...c, poin: c.poin + Math.floor(sale.total / 10000) }
+              ? { ...c, poin: Math.max(0, c.poin - redeemed + earned) }
               : c
           );
 
@@ -459,10 +617,10 @@ export const useAppStore = create<AppState>()(
         return sale;
       },
 
-      returnSale: (saleId) =>
+      returnSale: (saleId) => {
+        const target = get().sales.find((x) => x.id === saleId);
+        if (!target || target.status === 'Retur') return;
         set((s) => {
-          const target = s.sales.find((x) => x.id === saleId);
-          if (!target || target.status === 'Retur') return s;
           const operator = s.currentUser?.nama || 'Master';
           const tanggal = todayIso();
           const waktu = nowTime();
@@ -470,7 +628,8 @@ export const useAppStore = create<AppState>()(
           const updatedProducts = s.products.map((p) => {
             const item = target.items.find((i) => i.productId === p.id);
             if (!item) return p;
-            const stokAkhir = p.stok + item.qty;
+            const stockDelta = item.qty * (item.unitMultiplier || 1);
+            const stokAkhir = p.stok + stockDelta;
             newMovements.push({
               id: `sm-${Date.now()}-${p.id}`,
               tanggal,
@@ -479,7 +638,7 @@ export const useAppStore = create<AppState>()(
               kode: p.kode,
               nama: p.nama,
               tipe: 'Retur Jual',
-              qtyDelta: item.qty,
+              qtyDelta: stockDelta,
               stokAkhir,
               faktur: target.faktur,
               keterangan: 'Retur Penjualan',
@@ -507,9 +666,29 @@ export const useAppStore = create<AppState>()(
               ...s.cashflows,
             ],
           };
-        }),
+        });
+        get().logAudit('RETUR_JUAL', target.faktur, `Total retur: Rp ${target.total}`, 'warning');
+      },
 
-      deleteSale: (saleId) => set((s) => ({ sales: s.sales.filter((x) => x.id !== saleId) })),
+      deleteSale: (saleId) => {
+        const target = get().sales.find((x) => x.id === saleId);
+        set((s) => {
+          const updatedProducts = target && target.status !== 'Retur'
+            ? s.products.map((p) => {
+                const item = target.items.find((i) => i.productId === p.id);
+                if (!item) return p;
+                return { ...p, stok: p.stok + item.qty * (item.unitMultiplier || 1) };
+              })
+            : s.products;
+          return {
+            products: updatedProducts,
+            sales: s.sales.filter((x) => x.id !== saleId),
+          };
+        });
+        if (target) {
+          get().logAudit('HAPUS_FAKTUR_JUAL', target.faktur, `Total: Rp ${target.total} (${target.pelanggan})`, 'critical');
+        }
+      },
       setLastPrintedSale: (sale) => set({ lastPrintedSale: sale }),
 
       createPurchase: (payload) => {
@@ -578,10 +757,10 @@ export const useAppStore = create<AppState>()(
         return purchase;
       },
 
-      returnPurchase: (purchaseId) =>
+      returnPurchase: (purchaseId) => {
+        const target = get().purchases.find((x) => x.id === purchaseId);
+        if (!target || target.status === 'Retur') return;
         set((s) => {
-          const target = s.purchases.find((x) => x.id === purchaseId);
-          if (!target || target.status === 'Retur') return s;
           const operator = s.currentUser?.nama || 'Master';
           const tanggal = todayIso();
           const waktu = nowTime();
@@ -611,9 +790,17 @@ export const useAppStore = create<AppState>()(
             purchases: s.purchases.map((x) => (x.id === purchaseId ? { ...x, status: 'Retur' } : x)),
             stockMovements: [...newMovements, ...s.stockMovements],
           };
-        }),
+        });
+        get().logAudit('RETUR_BELI', target.faktur, `Total retur: Rp ${target.total}`, 'warning');
+      },
 
-      deletePurchase: (purchaseId) => set((s) => ({ purchases: s.purchases.filter((x) => x.id !== purchaseId) })),
+      deletePurchase: (purchaseId) => {
+        const target = get().purchases.find((x) => x.id === purchaseId);
+        set((s) => ({ purchases: s.purchases.filter((x) => x.id !== purchaseId) }));
+        if (target) {
+          get().logAudit('HAPUS_FAKTUR_BELI', target.faktur, `Total: Rp ${target.total} (${target.suplier})`, 'critical');
+        }
+      },
 
       payHutang: (purchaseId, amount, metode = 'Tunai') =>
         set((s) => {
@@ -746,9 +933,10 @@ export const useAppStore = create<AppState>()(
         const s = get();
         return JSON.stringify(
           {
-            version: 1,
+            version: 2,
             exportedAt: new Date().toISOString(),
             settings: s.settings,
+            categories: s.categories,
             products: s.products,
             suppliers: s.suppliers,
             customers: s.customers,
@@ -761,6 +949,8 @@ export const useAppStore = create<AppState>()(
             stockMovements: s.stockMovements,
             opnameRecords: s.opnameRecords,
             shifts: s.shifts,
+            promos: s.promos,
+            auditLogs: s.auditLogs,
           },
           null,
           2
@@ -773,6 +963,7 @@ export const useAppStore = create<AppState>()(
           if (!data || !Array.isArray(data.products)) return false;
           set((s) => ({
             settings: data.settings || s.settings,
+            categories: data.categories || s.categories,
             products: data.products || s.products,
             suppliers: data.suppliers || s.suppliers,
             customers: data.customers || s.customers,
@@ -785,7 +976,10 @@ export const useAppStore = create<AppState>()(
             stockMovements: data.stockMovements || [],
             opnameRecords: data.opnameRecords || [],
             shifts: data.shifts || [],
+            promos: data.promos || s.promos,
+            auditLogs: data.auditLogs || s.auditLogs,
           }));
+          get().logAudit('RESTORE_BACKUP', 'Database', 'Data dipulihkan dari file backup JSON', 'critical');
           return true;
         } catch {
           return false;
@@ -809,6 +1003,13 @@ export const useAppStore = create<AppState>()(
           autoBackups: [entry, ...withoutSameDay].slice(0, 7),
           lastAutoBackupDate: todayStr,
         });
+        if (isTauriDesktop()) {
+          void writeDesktopBackupFile(
+            `KasirKu-auto-${todayStr}.json`,
+            json,
+            s.settings.backupFolder
+          ).catch(() => {});
+        }
         return true;
       },
 
@@ -821,6 +1022,9 @@ export const useAppStore = create<AppState>()(
       deleteAutoBackup: (id) =>
         set((s) => ({ autoBackups: s.autoBackups.filter((b) => b.id !== id) })),
     }),
-    { name: 'pos-kasir-modern-v1' }
+    {
+      name: 'pos-kasir-modern-v1',
+      storage: createJSONStorage(() => hybridStorage),
+    }
   )
 );

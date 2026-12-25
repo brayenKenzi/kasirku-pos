@@ -2,10 +2,12 @@ import React, { useEffect, useState } from 'react';
 import {
   ArrowLeftRight,
   BarChart3,
+  Calculator,
   Clock,
   Command,
   Database,
   Delete,
+  HelpCircle,
   LayoutDashboard,
   Lock,
   Moon,
@@ -25,6 +27,8 @@ import { ReportsPage } from './pages/ReportsPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { ReceiptThermal } from './components/ReceiptThermal';
 import { UiFeedbackHost } from './components/UiFeedback';
+import { DailyClosingModal } from './components/DailyClosingModal';
+import { ShortcutHelpModal } from './components/ShortcutHelpModal';
 
 type MainTab = 'dashboard' | 'cashier' | 'transactions' | 'master' | 'reports' | 'settings';
 
@@ -38,7 +42,7 @@ const TAB_LABELS: Record<MainTab, string> = {
 };
 
 export function App() {
-  const { theme, currentUser, employees, settings, toggleTheme, login, logout, runAutoBackup } =
+  const { theme, currentUser, employees, settings, toggleTheme, login, logout, runAutoBackup, logAudit } =
     useAppStore();
 
   const [tab, setTab] = useState<MainTab>('dashboard');
@@ -47,7 +51,12 @@ export function App() {
   const [selectedEmpId, setSelectedEmpId] = useState(employees[0]?.id || 'emp-1');
   const [pin, setPin] = useState('');
   const [pinError, setPinError] = useState('');
+  const [failedPins, setFailedPins] = useState<Record<string, number>>({});
+  const [lockoutUntil, setLockoutUntil] = useState<Record<string, number>>({});
+  const [nowTs, setNowTs] = useState(() => Date.now());
   const [showCmd, setShowCmd] = useState(false);
+  const [showHelp, setShowHelp] = useState(false);
+  const [showClosing, setShowClosing] = useState(false);
   const [clock, setClock] = useState(() =>
     new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })
   );
@@ -63,19 +72,46 @@ export function App() {
   useEffect(() => {
     const t = setInterval(() => {
       setClock(new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }));
-    }, 15000);
+      setNowTs(Date.now());
+    }, 1000);
     return () => clearInterval(t);
   }, []);
 
+  const remainingLockSec = Math.max(
+    0,
+    Math.ceil(((lockoutUntil[selectedEmpId] || 0) - nowTs) / 1000)
+  );
+
   const tryLogin = (empId: string, code: string) => {
+    const until = lockoutUntil[empId] || 0;
+    if (Date.now() < until) {
+      soundError();
+      const left = Math.ceil((until - Date.now()) / 1000);
+      setPinError(`Terlalu banyak percobaan salah. Tunggu ${left} detik.`);
+      setPin('');
+      return;
+    }
     const user = login(empId, code);
     if (user) {
       soundSuccess();
       setPin('');
       setPinError('');
+      setFailedPins((prev) => ({ ...prev, [empId]: 0 }));
+      setLockoutUntil((prev) => ({ ...prev, [empId]: 0 }));
     } else {
       soundError();
-      setPinError('PIN salah. Coba lagi.');
+      const nextCount = (failedPins[empId] || 0) + 1;
+      setFailedPins((prev) => ({ ...prev, [empId]: nextCount }));
+      if (nextCount >= 5) {
+        const lockMs = 30000;
+        setLockoutUntil((prev) => ({ ...prev, [empId]: Date.now() + lockMs }));
+        setFailedPins((prev) => ({ ...prev, [empId]: 0 }));
+        const empName = employees.find((e) => e.id === empId)?.nama || empId;
+        logAudit('LOCKOUT_PIN', empName, 'Terkunci 30 detik karena 5x PIN salah', 'critical');
+        setPinError('5x PIN salah! Akun dikunci sementara 30 detik.');
+      } else {
+        setPinError(`PIN salah (${nextCount}/5). Coba lagi.`);
+      }
       setPin('');
     }
   };
@@ -129,16 +165,21 @@ export function App() {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setShowCmd((v) => !v);
+      } else if (e.key === '?' && !['INPUT', 'TEXTAREA', 'SELECT'].includes((e.target as HTMLElement)?.tagName || '')) {
+        e.preventDefault();
+        setShowHelp((v) => !v);
       } else if (e.key === 'F2' && tab !== 'cashier') {
         e.preventDefault();
         setTab('cashier');
-      } else if (e.key === 'Escape' && showCmd) {
-        setShowCmd(false);
+      } else if (e.key === 'Escape') {
+        if (showHelp) setShowHelp(false);
+        else if (showClosing) setShowClosing(false);
+        else if (showCmd) setShowCmd(false);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [currentUser, tab, showCmd]);
+  }, [currentUser, tab, showCmd, showHelp, showClosing]);
 
   const navigate = (nextTab: MainTab, sub?: string) => {
     setTab(nextTab);
@@ -171,9 +212,11 @@ export function App() {
                     className="h-12 w-12 shrink-0 rounded-2xl border border-[var(--border-subtle)] bg-white object-cover"
                   />
                 ) : (
-                  <div className="btn-primary flex h-11 w-11 items-center justify-center rounded-2xl">
-                    <Lock className="h-5 w-5" />
-                  </div>
+                  <img
+                    src="/app-icon.png"
+                    alt="KasirKu"
+                    className="h-12 w-12 shrink-0 rounded-2xl border border-[var(--border-subtle)] object-cover"
+                  />
                 )}
                 <div>
                   <h1 className="text-xl font-bold">{settings.namaToko}</h1>
@@ -230,7 +273,13 @@ export function App() {
                 />
               ))}
             </div>
-            {pinError && <div className="mb-3 text-xs font-medium text-rose-500">{pinError}</div>}
+            {remainingLockSec > 0 ? (
+              <div className="mb-3 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-center text-xs font-semibold text-rose-500">
+                Akun dikunci sementara ({remainingLockSec} dtk)
+              </div>
+            ) : (
+              pinError && <div className="mb-3 text-xs font-medium text-rose-500">{pinError}</div>
+            )}
             <div className="grid w-full max-w-[264px] grid-cols-3 gap-2.5">
               {['1', '2', '3', '4', '5', '6', '7', '8', '9'].map((d) => (
                 <button
@@ -296,9 +345,11 @@ export function App() {
                       className="h-8 w-8 shrink-0 rounded-xl border border-[var(--border-subtle)] bg-white object-cover"
                     />
                   ) : (
-                    <div className="btn-primary flex h-8 w-8 shrink-0 items-center justify-center rounded-xl text-xs font-bold">
-                      PK
-                    </div>
+                    <img
+                      src="/app-icon.png"
+                      alt="KasirKu"
+                      className="h-8 w-8 shrink-0 rounded-xl border border-[var(--border-subtle)] object-cover"
+                    />
                   )}
                   <span className="truncate text-sm font-bold tracking-tight">{settings.namaToko}</span>
                 </div>
@@ -374,7 +425,23 @@ export function App() {
               </button>
             </div>
 
-            <div className="flex items-center gap-3">
+            <div className="flex items-center gap-2">
+              {currentUser.role !== 'Gudang' && (
+                <button
+                  onClick={() => setShowClosing(true)}
+                  className="ui-btn hidden items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-semibold text-[var(--text-secondary)] hover:border-[var(--accent-border)] hover:text-[var(--text-primary)] sm:flex"
+                  title="Tutup Kasir Harian (Z-Report)"
+                >
+                  <Calculator className="h-3.5 w-3.5" /> Tutup Kasir
+                </button>
+              )}
+              <button
+                onClick={() => setShowHelp(true)}
+                className="ui-btn flex h-9 w-9 items-center justify-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--accent-border)] hover:text-[var(--text-primary)]"
+                title="Panduan & Shortcut (?)"
+              >
+                <HelpCircle className="h-4 w-4" />
+              </button>
               <span className="font-mono-tabular flex items-center gap-1.5 rounded-xl bg-[var(--bg-elevated)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)]">
                 <Clock className="h-3.5 w-3.5" /> {clock}
               </span>
@@ -390,7 +457,7 @@ export function App() {
         )}
 
         <main className="flex-1 overflow-hidden">
-          {tab === 'dashboard' && <DashboardPage onNavigate={navigate} />}
+          {tab === 'dashboard' && <DashboardPage onNavigate={navigate} onOpenClosing={() => setShowClosing(true)} />}
           {tab === 'cashier' && <CashierPage onExit={() => navigate('dashboard')} />}
           {tab === 'transactions' && (
             <TransactionsPage key={subTab} initialSub={subTab} onOpenCashier={() => navigate('cashier')} />
@@ -447,6 +514,8 @@ export function App() {
         </div>
       )}
 
+      {showClosing && <DailyClosingModal onClose={() => setShowClosing(false)} />}
+      {showHelp && <ShortcutHelpModal onClose={() => setShowHelp(false)} />}
       <ReceiptThermal />
       <UiFeedbackHost />
     </div>
