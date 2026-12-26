@@ -22,6 +22,7 @@ import type {
 import { addDaysIso, genFaktur, nowTime, todayIso } from '../lib/format';
 import { hashPin, isHashedPin, verifyPin } from '../lib/security';
 import { hybridStorage, isTauriDesktop, writeDesktopBackupFile } from '../lib/storage';
+import { getSaleReturnedAmount, roundStock } from '../lib/pricing';
 
 interface AppState {
   theme: 'dark' | 'light';
@@ -47,6 +48,8 @@ interface AppState {
   auditLogs: AuditLogEntry[];
   promos: PromoRule[];
   lastPrintedSale: Sale | null;
+  lastPrintedPurchase: Purchase | null;
+  printDocMode: 'thermal' | 'a4_sale' | 'a4_purchase';
 
   logAudit: (action: string, target: string, detail: string, severity?: 'info' | 'warning' | 'critical') => void;
   addPromo: (p: Omit<PromoRule, 'id'>) => void;
@@ -87,8 +90,15 @@ interface AppState {
 
   createSale: (payload: Omit<Sale, 'id' | 'tanggal' | 'waktu' | 'operator'> & { faktur?: string }) => Sale;
   returnSale: (saleId: string) => void;
+  returnSalePartial: (
+    saleId: string,
+    returns: { productId: string; satuan: string; qty: number }[],
+    reason?: string
+  ) => number;
   deleteSale: (saleId: string) => void;
   setLastPrintedSale: (sale: Sale | null) => void;
+  setLastPrintedPurchase: (purchase: Purchase | null) => void;
+  setPrintDocMode: (mode: 'thermal' | 'a4_sale' | 'a4_purchase') => void;
 
   createPurchase: (payload: Omit<Purchase, 'id' | 'faktur' | 'tanggal' | 'waktu' | 'operator'>) => Purchase;
   returnPurchase: (purchaseId: string) => void;
@@ -120,9 +130,68 @@ const seedProducts: Product[] = [
   { id: 'pr-2', kode: 'BRG0003', nama: 'CHARGER MOBIL CARS 20W', kategori: 'AKSESORIS', satuan: 'PCS', hargaBeli: 15000, hargaJual: 23100, stok: 3, stokMin: 5, diskonPersen: 0, suplier: 'PT Sumber Jaya', lokasi: 'Rak A-2', expired: '' },
   { id: 'pr-3', kode: 'BRG0004', nama: 'VOUCHER WIFI 1 HARI', kategori: 'KARTU PERDANA', satuan: 'PCS', hargaBeli: 2000, hargaJual: 5000, stok: 45, stokMin: 10, diskonPersen: 0, suplier: 'CV Telkom Mitra', lokasi: 'Etalase Kasir', expired: '' },
   { id: 'pr-4', kode: 'BRG0005', nama: 'PERDANA TELKOMSEL 15GB', kategori: 'KARTU PERDANA', satuan: 'PCS', hargaBeli: 15000, hargaJual: 18000, stok: 10, stokMin: 5, diskonPersen: 0, suplier: 'CV Telkom Mitra', lokasi: 'Etalase Kasir', expired: addDaysIso(120) },
-  { id: 'pr-5', kode: '8991001001', nama: 'INDOMIE GORENG SPESIAL 85G', kategori: 'MAKANAN', satuan: 'PCS', hargaBeli: 2700, hargaJual: 3500, hargaGrosir: 3100, minQtyGrosir: 10, satuanBesar: 'DUS', isiSatuanBesar: 40, stok: 120, stokMin: 24, diskonPersen: 0, suplier: 'PT Indofood Distribusi', lokasi: 'Rak B-1', expired: addDaysIso(180) },
-  { id: 'pr-6', kode: '8991001002', nama: 'AQUA BOTOL 600ML', kategori: 'MINUMAN', satuan: 'BTL', hargaBeli: 2300, hargaJual: 4000, hargaGrosir: 3200, minQtyGrosir: 12, satuanBesar: 'DUS', isiSatuanBesar: 24, stok: 72, stokMin: 24, diskonPersen: 0, suplier: 'PT Tirta Investama', lokasi: 'Chiller 1', expired: addDaysIso(300) },
-  { id: 'pr-7', kode: '8991001003', nama: 'TEH BOTOL SOSRO KOTAK 350ML', kategori: 'MINUMAN', satuan: 'PCS', hargaBeli: 3200, hargaJual: 5500, stok: 48, stokMin: 12, diskonPersen: 0, suplier: 'PT Sinar Sosro', lokasi: 'Chiller 2', expired: addDaysIso(20) },
+  {
+    id: 'pr-5',
+    kode: '8991001001',
+    nama: 'INDOMIE GORENG SPESIAL 85G',
+    kategori: 'MAKANAN',
+    satuan: 'PCS',
+    hargaBeli: 2700,
+    hargaJual: 3500,
+    hargaGrosir: 3100,
+    minQtyGrosir: 10,
+    satuanBesar: 'DUS',
+    isiSatuanBesar: 40,
+    satuanJual: [
+      { nama: 'RENCENG', isi: 5, hargaJual: 16500 },
+      { nama: 'DUS', isi: 40, hargaJual: 122000, barcode: '899100100140' },
+    ],
+    stok: 120,
+    stokMin: 24,
+    diskonPersen: 0,
+    suplier: 'PT Indofood Distribusi',
+    lokasi: 'Rak B-1',
+    expired: addDaysIso(180),
+  },
+  {
+    id: 'pr-6',
+    kode: '8991001002',
+    nama: 'AQUA BOTOL 600ML',
+    kategori: 'MINUMAN',
+    satuan: 'BTL',
+    hargaBeli: 2300,
+    hargaJual: 4000,
+    hargaGrosir: 3200,
+    minQtyGrosir: 12,
+    satuanBesar: 'DUS',
+    isiSatuanBesar: 24,
+    satuanJual: [
+      { nama: 'PAK', isi: 6, hargaJual: 21000 },
+      { nama: 'DUS', isi: 24, hargaJual: 72000, barcode: '899100100224' },
+    ],
+    stok: 72,
+    stokMin: 24,
+    diskonPersen: 0,
+    suplier: 'PT Tirta Investama',
+    lokasi: 'Chiller 1',
+    expired: addDaysIso(300),
+  },
+  {
+    id: 'pr-7',
+    kode: '8991001003',
+    nama: 'TEH BOTOL SOSRO KOTAK 350ML',
+    kategori: 'MINUMAN',
+    satuan: 'PCS',
+    hargaBeli: 3200,
+    hargaJual: 5500,
+    satuanJual: [{ nama: 'DUS', isi: 24, hargaJual: 96000 }],
+    stok: 48,
+    stokMin: 12,
+    diskonPersen: 0,
+    suplier: 'PT Sinar Sosro',
+    lokasi: 'Chiller 2',
+    expired: addDaysIso(20),
+  },
   { id: 'pr-8', kode: '8991001004', nama: 'KOPI SUSU GULA AREN', kategori: 'MINUMAN', satuan: 'CUP', hargaBeli: 7500, hargaJual: 18000, stok: 30, stokMin: 8, diskonPersen: 10, suplier: 'Internal Kitchen', lokasi: 'Bar Kasir', expired: '' },
 ];
 
@@ -272,6 +341,8 @@ export const useAppStore = create<AppState>()(
       auditLogs: [],
       promos: seedPromos,
       lastPrintedSale: seedSales[0],
+      lastPrintedPurchase: null,
+      printDocMode: 'thermal',
       autoBackups: [],
       lastAutoBackupDate: null,
 
@@ -460,8 +531,8 @@ export const useAppStore = create<AppState>()(
         set((s) => {
           const target = s.products.find((p) => p.id === productId);
           if (!target) return s;
-          const nextQty = Math.max(0, physicalQty);
-          const selisih = nextQty - target.stok;
+          const nextQty = roundStock(Math.max(0, physicalQty));
+          const selisih = roundStock(nextQty - target.stok);
           const tanggal = todayIso();
           const waktu = nowTime();
           const operator = s.currentUser?.nama || 'Master';
@@ -550,10 +621,11 @@ export const useAppStore = create<AppState>()(
         set((s) => {
           const newMovements: StockMovement[] = [];
           const updatedProducts = s.products.map((p) => {
-            const found = sale.items.find((i) => i.productId === p.id);
-            if (!found) return p;
-            const stockDelta = found.qty * (found.unitMultiplier || 1);
-            const stokAkhir = Math.max(0, p.stok - stockDelta);
+            const matching = sale.items.filter((i) => i.productId === p.id);
+            if (matching.length === 0) return p;
+            const stockDelta = roundStock(matching.reduce((sum, i) => sum + i.qty * (i.unitMultiplier || 1), 0));
+            const stokAkhir = roundStock(Math.max(0, p.stok - stockDelta));
+            const summary = matching.map((i) => `${i.qty} ${i.satuan}`).join(' + ');
             newMovements.push({
               id: `sm-${Date.now()}-${p.id}`,
               tanggal,
@@ -565,7 +637,7 @@ export const useAppStore = create<AppState>()(
               qtyDelta: -stockDelta,
               stokAkhir,
               faktur: sale.faktur,
-              keterangan: `Pelanggan: ${sale.pelanggan}${found.unitMultiplier && found.unitMultiplier > 1 ? ` (${found.qty} ${found.satuan})` : ''}`,
+              keterangan: `Pelanggan: ${sale.pelanggan} (${summary})`,
               operator,
             });
             return { ...p, stok: stokAkhir };
@@ -620,54 +692,121 @@ export const useAppStore = create<AppState>()(
       returnSale: (saleId) => {
         const target = get().sales.find((x) => x.id === saleId);
         if (!target || target.status === 'Retur') return;
+        const returns = target.items
+          .map((i) => ({
+            productId: i.productId,
+            satuan: i.satuan,
+            qty: roundStock(i.qty - (i.returnedQty || 0)),
+          }))
+          .filter((r) => r.qty > 0);
+        if (returns.length > 0) {
+          get().returnSalePartial(saleId, returns, 'Retur Penuh Faktur');
+        }
+      },
+
+      returnSalePartial: (saleId, returns, reason = 'Retur Penjualan') => {
+        const target = get().sales.find((x) => x.id === saleId);
+        if (!target || target.status === 'Retur' || returns.length === 0) return 0;
+
+        let totalRefund = 0;
         set((s) => {
           const operator = s.currentUser?.nama || 'Master';
           const tanggal = todayIso();
           const waktu = nowTime();
+          const stockAdds = new Map<string, number>();
+
+          const updatedItems = target.items.map((item) => {
+            const req = returns.find((r) => r.productId === item.productId && r.satuan === item.satuan);
+            if (!req || req.qty <= 0) return item;
+            const maxRet = roundStock(item.qty - (item.returnedQty || 0));
+            const retQty = roundStock(Math.min(maxRet, req.qty));
+            if (retQty <= 0) return item;
+
+            const lineRefund = item.qty > 0 ? Math.round((item.total / item.qty) * retQty) : 0;
+            totalRefund += lineRefund;
+            const baseDelta = roundStock(retQty * (item.unitMultiplier || 1));
+            stockAdds.set(item.productId, roundStock((stockAdds.get(item.productId) || 0) + baseDelta));
+
+            return { ...item, returnedQty: roundStock((item.returnedQty || 0) + retQty) };
+          });
+
+          const allReturned = updatedItems.every((i) => (i.returnedQty || 0) >= i.qty - 0.0001);
+          const nextStatus: Sale['status'] = allReturned ? 'Retur' : 'Retur Sebagian';
+
           const newMovements: StockMovement[] = [];
           const updatedProducts = s.products.map((p) => {
-            const item = target.items.find((i) => i.productId === p.id);
-            if (!item) return p;
-            const stockDelta = item.qty * (item.unitMultiplier || 1);
-            const stokAkhir = p.stok + stockDelta;
+            const delta = stockAdds.get(p.id) || 0;
+            if (delta <= 0) return p;
+            const stokAkhir = roundStock(p.stok + delta);
             newMovements.push({
-              id: `sm-${Date.now()}-${p.id}`,
+              id: `sm-${Date.now()}-${p.id}-${Math.random().toString(36).slice(2, 5)}`,
               tanggal,
               waktu,
               productId: p.id,
               kode: p.kode,
               nama: p.nama,
               tipe: 'Retur Jual',
-              qtyDelta: stockDelta,
+              qtyDelta: delta,
               stokAkhir,
               faktur: target.faktur,
-              keterangan: 'Retur Penjualan',
+              keterangan: reason,
               operator,
             });
             return { ...p, stok: stokAkhir };
           });
+
+          const nextReturnedAmount = Math.min(target.total, getSaleReturnedAmount(target) + totalRefund);
+          const nextNetTotal = Math.max(0, target.total - nextReturnedAmount);
+          const cashRefund =
+            target.jenisBayar === 'Kredit'
+              ? Math.max(0, target.terbayar - nextNetTotal)
+              : totalRefund;
+          const nextTerbayar = Math.min(target.terbayar, nextNetTotal);
+
+          const newCashflows =
+            cashRefund > 0
+              ? [
+                  {
+                    id: `cf-${Date.now()}`,
+                    faktur: target.faktur,
+                    tanggal,
+                    waktu,
+                    jenis: 'Keluar' as const,
+                    kategori: allReturned ? 'Retur Penjualan' : 'Retur Parsial',
+                    pemasukan: 0,
+                    pengeluaran: cashRefund,
+                    keterangan: `${reason} (${target.faktur})`,
+                    operator,
+                  },
+                  ...s.cashflows,
+                ]
+              : s.cashflows;
+
           return {
             products: updatedProducts,
-            sales: s.sales.map((x) => (x.id === saleId ? { ...x, status: 'Retur' } : x)),
+            sales: s.sales.map((x) =>
+              x.id === saleId
+                ? {
+                    ...x,
+                    items: updatedItems,
+                    status: nextStatus,
+                    returnedAmount: nextReturnedAmount,
+                    terbayar: nextTerbayar,
+                  }
+                : x
+            ),
             stockMovements: [...newMovements, ...s.stockMovements],
-            cashflows: [
-              {
-                id: `cf-${Date.now()}`,
-                faktur: target.faktur,
-                tanggal,
-                waktu,
-                jenis: 'Keluar',
-                kategori: 'Retur Penjualan',
-                pemasukan: 0,
-                pengeluaran: target.terbayar,
-                keterangan: `Retur ${target.faktur}`,
-                operator,
-              },
-              ...s.cashflows,
-            ],
+            cashflows: newCashflows,
           };
         });
-        get().logAudit('RETUR_JUAL', target.faktur, `Total retur: Rp ${target.total}`, 'warning');
+
+        get().logAudit(
+          'RETUR_PARSIAL',
+          target.faktur,
+          `${reason} · Refund: Rp ${totalRefund}`,
+          'warning'
+        );
+        return totalRefund;
       },
 
       deleteSale: (saleId) => {
@@ -675,9 +814,12 @@ export const useAppStore = create<AppState>()(
         set((s) => {
           const updatedProducts = target && target.status !== 'Retur'
             ? s.products.map((p) => {
-                const item = target.items.find((i) => i.productId === p.id);
-                if (!item) return p;
-                return { ...p, stok: p.stok + item.qty * (item.unitMultiplier || 1) };
+                const matching = target.items.filter((i) => i.productId === p.id);
+                if (matching.length === 0) return p;
+                const stockDelta = roundStock(
+                  matching.reduce((sum, i) => sum + Math.max(0, i.qty - (i.returnedQty || 0)) * (i.unitMultiplier || 1), 0)
+                );
+                return { ...p, stok: roundStock(p.stok + stockDelta) };
               })
             : s.products;
           return {
@@ -689,7 +831,9 @@ export const useAppStore = create<AppState>()(
           get().logAudit('HAPUS_FAKTUR_JUAL', target.faktur, `Total: Rp ${target.total} (${target.pelanggan})`, 'critical');
         }
       },
-      setLastPrintedSale: (sale) => set({ lastPrintedSale: sale }),
+      setLastPrintedSale: (sale) => set({ lastPrintedSale: sale, printDocMode: 'thermal' }),
+      setLastPrintedPurchase: (purchase) => set({ lastPrintedPurchase: purchase }),
+      setPrintDocMode: (mode) => set({ printDocMode: mode }),
 
       createPurchase: (payload) => {
         const operator = get().currentUser?.nama || 'Master';
@@ -707,9 +851,14 @@ export const useAppStore = create<AppState>()(
         set((s) => {
           const newMovements: StockMovement[] = [];
           const updatedProducts = s.products.map((p) => {
-            const item = purchase.items.find((i) => i.productId === p.id);
-            if (!item) return p;
-            const stokAkhir = p.stok + item.qty;
+            const matching = purchase.items.filter((i) => i.productId === p.id);
+            if (matching.length === 0) return p;
+            const stockDelta = roundStock(matching.reduce((sum, i) => sum + i.qty * (i.unitMultiplier || 1), 0));
+            const stokAkhir = roundStock(p.stok + stockDelta);
+            const last = matching[matching.length - 1];
+            const baseBuyPrice =
+              last.hargaBeli > 0 ? Math.round(last.hargaBeli / (last.unitMultiplier || 1)) : p.hargaBeli;
+            const summary = matching.map((i) => `${i.qty} ${i.satuan}`).join(' + ');
             newMovements.push({
               id: `sm-${Date.now()}-${p.id}`,
               tanggal,
@@ -718,13 +867,13 @@ export const useAppStore = create<AppState>()(
               kode: p.kode,
               nama: p.nama,
               tipe: 'Pembelian',
-              qtyDelta: item.qty,
+              qtyDelta: stockDelta,
               stokAkhir,
               faktur: purchase.faktur,
-              keterangan: `Suplier: ${purchase.suplier}`,
+              keterangan: `Suplier: ${purchase.suplier} (${summary})`,
               operator,
             });
-            return { ...p, stok: stokAkhir, hargaBeli: item.hargaBeli };
+            return { ...p, stok: stokAkhir, hargaBeli: baseBuyPrice };
           });
 
           const newCashflows =
@@ -766,9 +915,10 @@ export const useAppStore = create<AppState>()(
           const waktu = nowTime();
           const newMovements: StockMovement[] = [];
           const updatedProducts = s.products.map((p) => {
-            const item = target.items.find((i) => i.productId === p.id);
-            if (!item) return p;
-            const stokAkhir = Math.max(0, p.stok - item.qty);
+            const matching = target.items.filter((i) => i.productId === p.id);
+            if (matching.length === 0) return p;
+            const stockDelta = roundStock(matching.reduce((sum, i) => sum + i.qty * (i.unitMultiplier || 1), 0));
+            const stokAkhir = roundStock(Math.max(0, p.stok - stockDelta));
             newMovements.push({
               id: `sm-${Date.now()}-${p.id}`,
               tanggal,
@@ -777,7 +927,7 @@ export const useAppStore = create<AppState>()(
               kode: p.kode,
               nama: p.nama,
               tipe: 'Retur Beli',
-              qtyDelta: -item.qty,
+              qtyDelta: -stockDelta,
               stokAkhir,
               faktur: target.faktur,
               keterangan: 'Retur Pembelian',

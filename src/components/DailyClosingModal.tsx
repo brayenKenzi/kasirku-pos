@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { Calculator, CheckCircle2, X } from 'lucide-react';
 import { formatRp, soundSuccess, todayIso } from '../lib/format';
+import { getSaleNetTotal, getSaleReturnedAmount } from '../lib/pricing';
 import { useAppStore } from '../store/useAppStore';
 import { MoneyInput } from './MoneyInput';
 import { useUiStore } from './UiFeedback';
@@ -28,15 +29,30 @@ export const DailyClosingModal: React.FC<DailyClosingModalProps> = ({ onClose })
       Kredit: 0,
     };
     for (const s of todaySales) {
+      const net = getSaleNetTotal(s);
+      const ret = getSaleReturnedAmount(s);
       if (s.splitPayments && s.splitPayments.length > 0) {
+        let remainingRet = ret;
+        let remainingChange = s.kembali || 0;
         for (const p of s.splitPayments) {
-          byMethod[p.method] = (byMethod[p.method] || 0) + p.amount;
+          let amt = p.amount;
+          if (p.method === 'Tunai' && remainingChange > 0) {
+            const cut = Math.min(amt, remainingChange);
+            amt -= cut;
+            remainingChange -= cut;
+          }
+          if (remainingRet > 0) {
+            const rCut = Math.min(amt, remainingRet);
+            amt -= rCut;
+            remainingRet -= rCut;
+          }
+          if (amt > 0) byMethod[p.method] = (byMethod[p.method] || 0) + amt;
         }
       } else if (s.metodeBayar in byMethod) {
-        byMethod[s.metodeBayar as keyof typeof byMethod] += s.total;
+        byMethod[s.metodeBayar as keyof typeof byMethod] += net;
       }
     }
-    const totalSales = todaySales.reduce((a, b) => a + b.total, 0);
+    const totalSales = todaySales.reduce((a, b) => a + getSaleNetTotal(b), 0);
     const totalExpenses = expenses.filter((e) => e.tanggal === today).reduce((a, b) => a + b.total, 0);
     const cashIn = cashflows.filter((c) => c.tanggal === today).reduce((a, b) => a + b.pemasukan, 0);
     const cashOut = cashflows.filter((c) => c.tanggal === today).reduce((a, b) => a + b.pengeluaran, 0);

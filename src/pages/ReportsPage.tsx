@@ -2,6 +2,13 @@ import React, { useMemo, useState } from 'react';
 import { BarChart3, Download, FileSpreadsheet, Printer } from 'lucide-react';
 import { exportToCsv, formatRp, todayIso, triggerPrint } from '../lib/format';
 import { exportStyledExcel, getDatePresetRange } from '../lib/excel';
+import {
+  getSaleItemNetQty,
+  getSaleNetHpp,
+  getSaleNetTotal,
+  getSaleReturnedAmount,
+  roundStock,
+} from '../lib/pricing';
 import { useAppStore } from '../store/useAppStore';
 import { useUiStore } from '../components/UiFeedback';
 
@@ -36,8 +43,8 @@ export const ReportsPage: React.FC = () => {
   const rCashflow = useMemo(() => cashflows.filter((c) => inRange(c.tanggal)), [cashflows, fromDate, toDate]);
 
   const financeSummary = useMemo(() => {
-    const omzet = rSales.reduce((a, b) => a + b.total, 0);
-    const hpp = rSales.reduce((a, s) => a + s.items.reduce((x, i) => x + i.hargaBeli * i.qty, 0), 0);
+    const omzet = rSales.reduce((a, b) => a + getSaleNetTotal(b), 0);
+    const hpp = rSales.reduce((a, s) => a + getSaleNetHpp(s), 0);
     const biaya = rExpenses.reduce((a, e) => a + e.total, 0);
     const labaKotor = omzet - hpp;
     const labaBersih = labaKotor - biaya;
@@ -49,9 +56,12 @@ export const ReportsPage: React.FC = () => {
     const subtotal = rSales.reduce((a, s) => a + s.subtotal, 0);
     const diskon = rSales.reduce((a, s) => a + s.diskonNominal, 0);
     const pajak = rSales.reduce((a, s) => a + s.pajakNominal, 0);
-    const total = rSales.reduce((a, s) => a + s.total, 0);
-    const qty = rSales.reduce((a, s) => a + s.items.reduce((x, i) => x + i.qty, 0), 0);
-    return { count: rSales.length, qty, subtotal, diskon, pajak, total };
+    const total = rSales.reduce((a, s) => a + getSaleNetTotal(s), 0);
+    const qty = rSales.reduce(
+      (a, s) => a + s.items.reduce((x, i) => x + getSaleItemNetQty(i), 0),
+      0
+    );
+    return { count: rSales.length, qty: roundStock(qty), subtotal, diskon, pajak, total };
   }, [rSales]);
 
   const purchaseTotals = useMemo(() => {
@@ -77,9 +87,9 @@ export const ReportsPage: React.FC = () => {
     [rSales, debtStatus]
   );
   const piutangTotals = useMemo(() => {
-    const total = filteredPiutang.reduce((a, x) => a + x.total, 0);
+    const total = filteredPiutang.reduce((a, x) => a + getSaleNetTotal(x), 0);
     const terbayar = filteredPiutang.reduce((a, x) => a + x.terbayar, 0);
-    return { count: filteredPiutang.length, total, terbayar, sisa: total - terbayar };
+    return { count: filteredPiutang.length, total, terbayar, sisa: Math.max(0, total - terbayar) };
   }, [filteredPiutang]);
 
   const cashTotals = useMemo(() => {
@@ -102,12 +112,27 @@ export const ReportsPage: React.FC = () => {
   const paymentBreakdown = useMemo(() => {
     const map = new Map<string, number>();
     for (const s of rSales) {
+      const ret = getSaleReturnedAmount(s);
       if (s.splitPayments && s.splitPayments.length > 0) {
+        let remRet = ret;
+        let remChange = s.kembali || 0;
         for (const sp of s.splitPayments) {
-          map.set(sp.method, (map.get(sp.method) || 0) + sp.amount);
+          let amt = sp.amount;
+          if (sp.method === 'Tunai' && remChange > 0) {
+            const cut = Math.min(amt, remChange);
+            amt -= cut;
+            remChange -= cut;
+          }
+          if (remRet > 0) {
+            const rCut = Math.min(amt, remRet);
+            amt -= rCut;
+            remRet -= rCut;
+          }
+          if (amt > 0) map.set(sp.method, (map.get(sp.method) || 0) + amt);
         }
       } else {
-        map.set(s.metodeBayar, (map.get(s.metodeBayar) || 0) + s.total);
+        const net = getSaleNetTotal(s);
+        if (net > 0) map.set(s.metodeBayar, (map.get(s.metodeBayar) || 0) + net);
       }
     }
     return Array.from(map.entries());
@@ -116,7 +141,7 @@ export const ReportsPage: React.FC = () => {
   const dailyTrend = useMemo(() => {
     const map = new Map<string, number>();
     for (const s of rSales) {
-      map.set(s.tanggal, (map.get(s.tanggal) || 0) + s.total);
+      map.set(s.tanggal, (map.get(s.tanggal) || 0) + getSaleNetTotal(s));
     }
     return Array.from(map.entries()).sort((a, b) => a[0].localeCompare(b[0])).slice(-10);
   }, [rSales]);
@@ -127,9 +152,12 @@ export const ReportsPage: React.FC = () => {
     const map = new Map<string, { nama: string; qty: number; rev: number }>();
     for (const s of rSales) {
       for (const i of s.items) {
+        const netQty = getSaleItemNetQty(i);
+        if (netQty <= 0) continue;
+        const netRev = i.qty > 0 ? Math.round((i.total / i.qty) * netQty) : 0;
         const cur = map.get(i.productId) || { nama: i.nama, qty: 0, rev: 0 };
-        cur.qty += i.qty;
-        cur.rev += i.total;
+        cur.qty = roundStock(cur.qty + netQty);
+        cur.rev += netRev;
         map.set(i.productId, cur);
       }
     }
@@ -139,7 +167,7 @@ export const ReportsPage: React.FC = () => {
   const salesCommission = useMemo(() => {
     return salesPeople.map((sp) => {
       const spSales = rSales.filter((s) => s.sales === sp.nama);
-      const totalOmzet = spSales.reduce((a, b) => a + b.total, 0);
+      const totalOmzet = spSales.reduce((a, b) => a + getSaleNetTotal(b), 0);
       return {
         nama: sp.nama,
         transaksi: spSales.length,
@@ -162,7 +190,7 @@ export const ReportsPage: React.FC = () => {
     for (const s of rSales) {
       const cur = map.get(s.operator) || { count: 0, total: 0 };
       cur.count += 1;
-      cur.total += s.total;
+      cur.total += getSaleNetTotal(s);
       map.set(s.operator, cur);
     }
     return Array.from(map.entries());
@@ -226,10 +254,10 @@ export const ReportsPage: React.FC = () => {
             waktu: s.waktu,
             pelanggan: s.pelanggan,
             metode: s.metodeBayar,
-            qty: s.items.reduce((a, i) => a + i.qty, 0),
+            qty: s.items.reduce((a, i) => a + getSaleItemNetQty(i), 0),
             subtotal: s.subtotal,
             diskon: s.diskonNominal,
-            total: s.total,
+            total: getSaleNetTotal(s),
             status: s.status,
           })),
           totals: {
@@ -692,17 +720,21 @@ export const ReportsPage: React.FC = () => {
                   <tr><th className="py-2">Faktur</th><th className="py-2">{sub === 'hutang' ? 'Suplier' : 'Pelanggan'}</th><th className="py-2">Jatuh Tempo</th><th className="py-2 text-right">Total</th><th className="py-2 text-right">Terbayar</th><th className="py-2 text-right">Sisa</th><th className="py-2 text-center">Status</th></tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-subtle)]">
-                  {list.map((x) => (
-                    <tr key={x.id}>
-                      <td className="font-mono-tabular py-2.5 font-semibold">{x.faktur}</td>
-                      <td className="py-2.5">{'suplier' in x ? x.suplier : x.pelanggan}</td>
-                      <td className="font-mono-tabular py-2.5">{x.jatuhTempo}</td>
-                      <td className="font-mono-tabular py-2.5 text-right">{formatRp(x.total)}</td>
-                      <td className="font-mono-tabular py-2.5 text-right text-emerald-500">{formatRp(x.terbayar)}</td>
-                      <td className="font-mono-tabular py-2.5 text-right font-bold text-rose-500">{formatRp(x.total - x.terbayar)}</td>
-                      <td className="py-2.5 text-center">{x.status}</td>
-                    </tr>
-                  ))}
+                  {list.map((x) => {
+                    const rowTotal = sub === 'piutang' && 'items' in x ? getSaleNetTotal(x as typeof rSales[number]) : x.total;
+                    const rowSisa = Math.max(0, rowTotal - x.terbayar);
+                    return (
+                      <tr key={x.id}>
+                        <td className="font-mono-tabular py-2.5 font-semibold">{x.faktur}</td>
+                        <td className="py-2.5">{'suplier' in x ? x.suplier : x.pelanggan}</td>
+                        <td className="font-mono-tabular py-2.5">{x.jatuhTempo}</td>
+                        <td className="font-mono-tabular py-2.5 text-right">{formatRp(rowTotal)}</td>
+                        <td className="font-mono-tabular py-2.5 text-right text-emerald-500">{formatRp(x.terbayar)}</td>
+                        <td className="font-mono-tabular py-2.5 text-right font-bold text-rose-500">{formatRp(rowSisa)}</td>
+                        <td className="py-2.5 text-center">{x.status}</td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
                 <tfoot className="border-t-2 border-[var(--accent-border)] bg-[var(--accent-soft)] font-bold">
                   <tr>
@@ -744,7 +776,22 @@ export const ReportsPage: React.FC = () => {
               </thead>
               <tbody className="divide-y divide-[var(--border-subtle)]">
                 {rSales.map((s) => (
-                  <tr key={s.id}><td className="font-mono-tabular py-2.5 font-semibold">{s.faktur}</td><td className="font-mono-tabular py-2.5">{s.tanggal}</td><td className="py-2.5">{s.pelanggan}</td><td className="py-2.5">{s.metodeBayar}</td><td className="font-mono-tabular py-2.5 text-right">{formatRp(s.subtotal)}</td><td className="font-mono-tabular py-2.5 text-right text-rose-500">{s.diskonNominal ? formatRp(s.diskonNominal) : '-'}</td><td className="font-mono-tabular py-2.5 text-right font-bold">{formatRp(s.total)}</td></tr>
+                  <tr key={s.id}>
+                    <td className="font-mono-tabular py-2.5 font-semibold">{s.faktur}</td>
+                    <td className="font-mono-tabular py-2.5">{s.tanggal}</td>
+                    <td className="py-2.5">{s.pelanggan}</td>
+                    <td className="py-2.5">{s.metodeBayar}</td>
+                    <td className="font-mono-tabular py-2.5 text-right">{formatRp(s.subtotal)}</td>
+                    <td className="font-mono-tabular py-2.5 text-right text-rose-500">{s.diskonNominal ? formatRp(s.diskonNominal) : '-'}</td>
+                    <td className="font-mono-tabular py-2.5 text-right font-bold">
+                      {formatRp(getSaleNetTotal(s))}
+                      {getSaleReturnedAmount(s) > 0 && (
+                        <div className="text-[10px] font-medium text-amber-500">
+                          Retur -{formatRp(getSaleReturnedAmount(s))}
+                        </div>
+                      )}
+                    </td>
+                  </tr>
                 ))}
               </tbody>
               <tfoot className="border-t-2 border-[var(--accent-border)] bg-[var(--accent-soft)] font-bold">

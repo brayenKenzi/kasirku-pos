@@ -5,6 +5,8 @@ import {
   Banknote,
   Eye,
   FileSpreadsheet,
+  FileText,
+  MessageCircle,
   Plus,
   Printer,
   RotateCcw,
@@ -13,9 +15,11 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
-import { addDaysIso, formatRp, soundSuccess, todayIso } from '../lib/format';
+import { addDaysIso, formatRp, soundSuccess, todayIso, triggerPrint } from '../lib/format';
 import { printSaleReceipt } from '../lib/receipt';
 import { exportStyledExcel, getDatePresetRange } from '../lib/excel';
+import { getProductUnits, getSaleNetTotal, getSaleReturnedAmount, roundStock } from '../lib/pricing';
+import { buildPiutangReminderWaText, buildSaleReceiptWaText, openWhatsApp } from '../lib/whatsapp';
 import { useAppStore } from '../store/useAppStore';
 import { useUiStore } from '../components/UiFeedback';
 import { MoneyInput } from '../components/MoneyInput';
@@ -38,10 +42,13 @@ export const TransactionsPage: React.FC<TransactionsPageProps> = ({ initialSub, 
     cashflows,
     products,
     suppliers,
+    customers,
     addProduct,
-    returnSale,
+    returnSalePartial,
     deleteSale,
     setLastPrintedSale,
+    setLastPrintedPurchase,
+    setPrintDocMode,
     createPurchase,
     returnPurchase,
     deletePurchase,
@@ -60,6 +67,35 @@ export const TransactionsPage: React.FC<TransactionsPageProps> = ({ initialSub, 
 
   const [detailSale, setDetailSale] = useState<Sale | null>(null);
   const [detailPurchase, setDetailPurchase] = useState<Purchase | null>(null);
+  const [returnSaleTarget, setReturnSaleTarget] = useState<Sale | null>(null);
+  const [returnQtys, setReturnQtys] = useState<Record<string, string>>({});
+  const [returnReason, setReturnReason] = useState('');
+
+  const findCustomerPhone = (name: string) =>
+    customers.find((c) => c.nama === name)?.telepon || '';
+
+  const printA4SaleInvoice = (s: Sale) => {
+    setLastPrintedSale(s);
+    setPrintDocMode('a4_sale');
+    setTimeout(() => triggerPrint('receipt'), 40);
+  };
+
+  const printA4PurchaseNote = (p: Purchase) => {
+    setLastPrintedPurchase(p);
+    setPrintDocMode('a4_purchase');
+    setTimeout(() => triggerPrint('receipt'), 40);
+  };
+
+  const openPartialReturnModal = (s: Sale) => {
+    const init: Record<string, string> = {};
+    for (const item of s.items) {
+      const rem = roundStock(item.qty - (item.returnedQty || 0));
+      if (rem > 0) init[`${item.productId}::${item.satuan}`] = '0';
+    }
+    setReturnQtys(init);
+    setReturnReason('Barang rusak / tukar');
+    setReturnSaleTarget(s);
+  };
 
   const [showAddPurchase, setShowAddPurchase] = useState(false);
   const [purSupplier, setPurSupplier] = useState(suppliers[0]?.nama || '');
@@ -69,6 +105,7 @@ export const TransactionsPage: React.FC<TransactionsPageProps> = ({ initialSub, 
   const [purOngkir, setPurOngkir] = useState('0');
   const [purItems, setPurItems] = useState<PurchaseItem[]>([]);
   const [selectedProdId, setSelectedProdId] = useState(products[0]?.id || '');
+  const [purUnitName, setPurUnitName] = useState(products[0]?.satuan || 'PCS');
   const [purQty, setPurQty] = useState('10');
   const [purBuyPrice, setPurBuyPrice] = useState(String(products[0]?.hargaBeli || 0));
 
@@ -459,7 +496,14 @@ export const TransactionsPage: React.FC<TransactionsPageProps> = ({ initialSub, 
                   <td className="font-mono-tabular px-4 py-2.5">{s.tanggal} {s.waktu}</td>
                   <td className="px-4 py-2.5">{s.jenisBayar} ({s.metodeBayar})</td>
                   <td className="px-4 py-2.5">{s.pelanggan}</td>
-                  <td className="font-mono-tabular px-4 py-2.5 text-right font-bold">{formatRp(s.total)}</td>
+                  <td className="font-mono-tabular px-4 py-2.5 text-right font-bold">
+                    {formatRp(getSaleNetTotal(s))}
+                    {getSaleReturnedAmount(s) > 0 && s.status !== 'Retur' && (
+                      <div className="text-[10px] font-medium text-amber-400">
+                        Retur -{formatRp(getSaleReturnedAmount(s))}
+                      </div>
+                    )}
+                  </td>
                   <td className="px-4 py-2.5 text-center">
                     <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${s.status === 'Lunas' ? 'bg-emerald-500/15 text-emerald-400' : s.status === 'Retur' ? 'bg-rose-500/15 text-rose-400' : 'bg-amber-500/15 text-amber-400'}`}>
                       {s.status}
@@ -484,15 +528,24 @@ export const TransactionsPage: React.FC<TransactionsPageProps> = ({ initialSub, 
                       >
                         <Printer className="h-3.5 w-3.5" />
                       </button>
+                      <button
+                        onClick={() => printA4SaleInvoice(s)}
+                        title="Cetak Faktur Grosir A4"
+                        className="rounded p-1 text-sky-400 hover:bg-sky-500/10"
+                      >
+                        <FileText className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        onClick={() => openWhatsApp(findCustomerPhone(s.pelanggan), buildSaleReceiptWaText(s, settings))}
+                        title="Kirim Struk via WhatsApp"
+                        className="rounded p-1 text-emerald-500 hover:bg-emerald-500/10"
+                      >
+                        <MessageCircle className="h-3.5 w-3.5" />
+                      </button>
                       {s.status !== 'Retur' && (
                         <button
-                          onClick={async () => {
-                            if (await requireSupervisorPin(`Retur faktur ${s.faktur}`)) {
-                              returnSale(s.id);
-                              toast(`Faktur ${s.faktur} diretur & stok dikembalikan`);
-                            }
-                          }}
-                          title="Retur (Butuh PIN Supervisor)"
+                          onClick={() => openPartialReturnModal(s)}
+                          title="Retur Sebagian / Penuh (Butuh PIN Supervisor)"
                           className="rounded p-1 text-amber-400 hover:bg-amber-500/10"
                         >
                           <RotateCcw className="h-3.5 w-3.5" />
@@ -634,7 +687,8 @@ export const TransactionsPage: React.FC<TransactionsPageProps> = ({ initialSub, 
             </thead>
             <tbody className="divide-y divide-[var(--border-subtle)]">
               {filteredPiutang.map((p) => {
-                const sisa = p.total - p.terbayar;
+                const netTotal = getSaleNetTotal(p);
+                const sisa = Math.max(0, netTotal - p.terbayar);
                 return (
                   <tr key={p.id}>
                     <td className="font-mono-tabular px-4 py-2.5 font-semibold">{p.faktur}</td>
@@ -643,25 +697,39 @@ export const TransactionsPage: React.FC<TransactionsPageProps> = ({ initialSub, 
                       {p.jatuhTempo}
                       {dueBadge(p.jatuhTempo, p.status)}
                     </td>
-                    <td className="font-mono-tabular px-4 py-2.5 text-right">{formatRp(p.total)}</td>
+                    <td className="font-mono-tabular px-4 py-2.5 text-right">
+                      {formatRp(netTotal)}
+                      {getSaleReturnedAmount(p) > 0 && (
+                        <div className="text-[10px] text-amber-400">Retur -{formatRp(getSaleReturnedAmount(p))}</div>
+                      )}
+                    </td>
                     <td className="font-mono-tabular px-4 py-2.5 text-right text-emerald-400">{formatRp(p.terbayar)}</td>
                     <td className="font-mono-tabular px-4 py-2.5 text-right font-bold text-amber-400">{formatRp(sisa)}</td>
                     <td className="px-4 py-2.5 text-center">
                       {sisa > 0 ? (
-                        <button
-                          onClick={async () => {
-                            const val = await prompt({ title: `Terima Piutang ${p.faktur}`, label: `Sisa: ${formatRp(sisa)}`, defaultValue: String(sisa), type: 'number' });
-                            const amt = Number(val || 0);
-                            if (amt > 0) {
-                              payPiutang(p.id, amt);
-                              soundSuccess();
-                              toast(`Cicilan piutang ${formatRp(amt)} diterima`);
-                            }
-                          }}
-                          className="rounded-lg bg-[var(--accent-primary)] px-2.5 py-1 text-white"
-                        >
-                          Terima Bayar
-                        </button>
+                        <div className="flex items-center justify-center gap-1.5">
+                          <button
+                            onClick={() => openWhatsApp(findCustomerPhone(p.pelanggan), buildPiutangReminderWaText(p, settings))}
+                            title="Tagih Piutang via WhatsApp"
+                            className="rounded-lg bg-emerald-600 p-1.5 text-white hover:bg-emerald-500"
+                          >
+                            <MessageCircle className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            onClick={async () => {
+                              const val = await prompt({ title: `Terima Piutang ${p.faktur}`, label: `Sisa: ${formatRp(sisa)}`, defaultValue: String(sisa), type: 'number' });
+                              const amt = Number(val || 0);
+                              if (amt > 0) {
+                                payPiutang(p.id, amt);
+                                soundSuccess();
+                                toast(`Cicilan piutang ${formatRp(amt)} diterima`);
+                              }
+                            }}
+                            className="rounded-lg bg-[var(--accent-primary)] px-2.5 py-1 text-white"
+                          >
+                            Terima Bayar
+                          </button>
+                        </div>
                       ) : (
                         <span className="font-semibold text-emerald-400">Lunas</span>
                       )}
@@ -733,9 +801,16 @@ export const TransactionsPage: React.FC<TransactionsPageProps> = ({ initialSub, 
               Pelanggan: {detailSale.pelanggan} • Kasir: {detailSale.operator} • {detailSale.tanggal} {detailSale.waktu}
             </div>
             <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] p-3 text-xs">
-              {detailSale.items.map((i) => (
-                <div key={i.productId} className="flex justify-between py-2">
-                  <span>{i.nama} ({i.qty} {i.satuan} x {formatRp(i.hargaJual)})</span>
+              {detailSale.items.map((i, idx) => (
+                <div key={`${i.productId}-${i.satuan}-${idx}`} className="flex justify-between py-2">
+                  <div>
+                    <span>{i.nama} ({i.qty} {i.satuan} x {formatRp(i.hargaJual)})</span>
+                    {(i.returnedQty || 0) > 0 && (
+                      <div className="text-[10px] font-semibold text-amber-400">
+                        Diretur: {i.returnedQty} {i.satuan}
+                      </div>
+                    )}
+                  </div>
                   <span className="font-mono-tabular font-bold">{formatRp(i.total)}</span>
                 </div>
               ))}
@@ -751,10 +826,129 @@ export const TransactionsPage: React.FC<TransactionsPageProps> = ({ initialSub, 
                 ))}
               </div>
             )}
-            <div className="mt-3 flex justify-between font-bold">
-              <span>Grand Total</span>
-              <span className="font-mono-tabular">{formatRp(detailSale.total)}</span>
+            <div className="mt-3 space-y-1 text-sm">
+              {getSaleReturnedAmount(detailSale) > 0 && (
+                <>
+                  <div className="flex justify-between text-xs text-[var(--text-secondary)]">
+                    <span>Total Faktur Awal</span>
+                    <span className="font-mono-tabular">{formatRp(detailSale.total)}</span>
+                  </div>
+                  <div className="flex justify-between text-xs font-semibold text-amber-400">
+                    <span>Total Retur</span>
+                    <span className="font-mono-tabular">-{formatRp(getSaleReturnedAmount(detailSale))}</span>
+                  </div>
+                </>
+              )}
+              <div className="flex justify-between font-bold">
+                <span>{getSaleReturnedAmount(detailSale) > 0 ? 'Total Bersih' : 'Grand Total'}</span>
+                <span className="font-mono-tabular">{formatRp(getSaleNetTotal(detailSale))}</span>
+              </div>
             </div>
+            <div className="mt-4 flex flex-wrap gap-2 text-xs">
+              <button
+                onClick={() => printA4SaleInvoice(detailSale)}
+                className="ui-btn flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] py-2 font-semibold hover:border-[var(--accent-border)]"
+              >
+                <FileText className="h-3.5 w-3.5" /> Faktur A4
+              </button>
+              <button
+                onClick={() => openWhatsApp(findCustomerPhone(detailSale.pelanggan), buildSaleReceiptWaText(detailSale, settings))}
+                className="ui-btn flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-emerald-600 py-2 font-semibold text-white hover:bg-emerald-500"
+              >
+                <MessageCircle className="h-3.5 w-3.5" /> Kirim WA
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Partial Return Modal */}
+      {returnSaleTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm" onClick={() => setReturnSaleTarget(null)}>
+          <div className="surface-card animate-modal-enter w-full max-w-lg rounded-2xl p-6" onClick={(e) => e.stopPropagation()}>
+            <div className="mb-3 flex items-center justify-between">
+              <div>
+                <h3 className="text-lg font-bold">Retur Barang — {returnSaleTarget.faktur}</h3>
+                <p className="text-xs text-[var(--text-secondary)]">Isi jumlah item yang diretur (bisa sebagian atau semua).</p>
+              </div>
+              <button onClick={() => setReturnSaleTarget(null)}><X className="h-5 w-5" /></button>
+            </div>
+
+            <div className="mb-3 flex justify-end">
+              <button
+                type="button"
+                onClick={() => {
+                  const all: Record<string, string> = {};
+                  for (const item of returnSaleTarget.items) {
+                    const rem = roundStock(item.qty - (item.returnedQty || 0));
+                    if (rem > 0) all[`${item.productId}::${item.satuan}`] = String(rem);
+                  }
+                  setReturnQtys(all);
+                }}
+                className="text-xs font-semibold text-amber-500 hover:underline"
+              >
+                Pilih Retur Semua Item
+              </button>
+            </div>
+
+            <div className="mb-4 max-h-64 divide-y divide-[var(--border-subtle)] overflow-y-auto rounded-xl border border-[var(--border-subtle)] px-3 text-xs">
+              {returnSaleTarget.items.map((item) => {
+                const key = `${item.productId}::${item.satuan}`;
+                const rem = roundStock(item.qty - (item.returnedQty || 0));
+                return (
+                  <div key={key} className="flex items-center justify-between gap-3 py-2.5">
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate font-semibold">{item.nama}</div>
+                      <div className="font-mono-tabular text-[11px] text-[var(--text-secondary)]">
+                        Beli: {item.qty} {item.satuan} · Sisa bisa retur: {rem} {item.satuan}
+                      </div>
+                    </div>
+                    <input
+                      type="number"
+                      step="any"
+                      min={0}
+                      max={rem}
+                      disabled={rem <= 0}
+                      value={returnQtys[key] ?? '0'}
+                      onChange={(e) => setReturnQtys({ ...returnQtys, [key]: e.target.value })}
+                      className="font-mono-tabular w-20 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-1.5 text-center font-bold disabled:opacity-40"
+                    />
+                  </div>
+                );
+              })}
+            </div>
+
+            <input
+              value={returnReason}
+              onChange={(e) => setReturnReason(e.target.value)}
+              placeholder="Alasan retur (mis. kemasan rusak / salah ukuran)..."
+              className="mb-4 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2 text-xs"
+            />
+
+            <button
+              type="button"
+              onClick={async () => {
+                const payload = returnSaleTarget.items
+                  .map((item) => {
+                    const key = `${item.productId}::${item.satuan}`;
+                    const q = parseFloat(returnQtys[key] || '0');
+                    return { productId: item.productId, satuan: item.satuan, qty: isNaN(q) ? 0 : q };
+                  })
+                  .filter((r) => r.qty > 0);
+                if (payload.length === 0) {
+                  toast('Masukkan minimal 1 qty barang yang ingin diretur', 'error');
+                  return;
+                }
+                if (!(await requireSupervisorPin(`Retur faktur ${returnSaleTarget.faktur}`))) return;
+                const refund = returnSalePartial(returnSaleTarget.id, payload, returnReason || 'Retur Penjualan');
+                soundSuccess();
+                toast(`Retur berhasil! Refund: ${formatRp(refund)} & stok dikembalikan.`);
+                setReturnSaleTarget(null);
+              }}
+              className="w-full rounded-xl bg-amber-500 py-3 text-sm font-bold text-slate-950 hover:bg-amber-400"
+            >
+              Konfirmasi Retur (Butuh PIN Supervisor)
+            </button>
           </div>
         </div>
       )}
@@ -782,6 +976,12 @@ export const TransactionsPage: React.FC<TransactionsPageProps> = ({ initialSub, 
               <span>Total Akhir</span>
               <span className="font-mono-tabular">{formatRp(detailPurchase.total)}</span>
             </div>
+            <button
+              onClick={() => printA4PurchaseNote(detailPurchase)}
+              className="ui-btn mt-4 flex w-full items-center justify-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] py-2.5 text-xs font-semibold hover:border-[var(--accent-border)]"
+            >
+              <FileText className="h-4 w-4" /> Cetak Nota Pembelian / PO (A4)
+            </button>
           </div>
         </div>
       )}
@@ -816,8 +1016,8 @@ export const TransactionsPage: React.FC<TransactionsPageProps> = ({ initialSub, 
               )}
             </div>
 
-            <div className="mb-3 grid grid-cols-12 items-end gap-2 text-xs">
-              <div className="col-span-6">
+            <div className="mb-2 grid grid-cols-12 items-end gap-2 text-xs">
+              <div className="col-span-12 sm:col-span-4">
                 <div className="mb-1 flex items-center justify-between">
                   <label className="text-[var(--text-secondary)]">Pilih Barang</label>
                   <button
@@ -844,25 +1044,54 @@ export const TransactionsPage: React.FC<TransactionsPageProps> = ({ initialSub, 
                   onChange={(e) => {
                     setSelectedProdId(e.target.value);
                     const found = products.find((p) => p.id === e.target.value);
-                    if (found) setPurBuyPrice(String(found.hargaBeli));
+                    if (found) {
+                      setPurUnitName(found.satuan);
+                      setPurBuyPrice(String(found.hargaBeli));
+                    }
                   }}
                   className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2"
                 >
                   {products.map((p) => <option key={p.id} value={p.id}>{p.kode} - {p.nama}</option>)}
                 </select>
               </div>
-              <div className="col-span-2">
+              <div className="col-span-4 sm:col-span-3">
+                <label className="mb-1 block text-[var(--text-secondary)]">Satuan Beli</label>
+                <select
+                  value={purUnitName}
+                  onChange={(e) => {
+                    const nextName = e.target.value;
+                    setPurUnitName(nextName);
+                    const found = products.find((p) => p.id === selectedProdId);
+                    if (found) {
+                      const unit = getProductUnits(found).find((u) => u.nama === nextName);
+                      setPurBuyPrice(String(Math.round(found.hargaBeli * (unit?.isi || 1))));
+                    }
+                  }}
+                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-2 font-semibold"
+                >
+                  {(() => {
+                    const found = products.find((p) => p.id === selectedProdId);
+                    if (!found) return <option value="PCS">PCS</option>;
+                    return getProductUnits(found).map((u) => (
+                      <option key={u.nama} value={u.nama}>
+                        {u.nama}{u.isi > 1 ? ` (×${u.isi})` : ''}
+                      </option>
+                    ));
+                  })()}
+                </select>
+              </div>
+              <div className="col-span-3 sm:col-span-1">
                 <label className="mb-1 block text-[var(--text-secondary)]">Qty</label>
                 <input
                   type="number"
                   min={1}
                   value={purQty}
                   onChange={(e) => setPurQty(e.target.value)}
-                  className="font-mono-tabular w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 py-2 text-center"
+                  className="font-mono-tabular w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-2 text-center"
                   placeholder="Qty"
                 />
               </div>
-              <div className="col-span-2">
+              <div className="col-span-5 sm:col-span-2">
                 <label className="mb-1 block text-[var(--text-secondary)]">Harga Beli</label>
                 <MoneyInput
                   value={purBuyPrice}
@@ -871,7 +1100,7 @@ export const TransactionsPage: React.FC<TransactionsPageProps> = ({ initialSub, 
                   placeholder="0"
                 />
               </div>
-              <div className="col-span-2">
+              <div className="col-span-12 sm:col-span-2">
                 <button
                   type="button"
                   onClick={() => {
@@ -879,17 +1108,33 @@ export const TransactionsPage: React.FC<TransactionsPageProps> = ({ initialSub, 
                     const qty = Math.max(1, Number(purQty) || 1);
                     const buy = Math.max(0, Number(purBuyPrice) || 0);
                     if (!p) return;
+                    const unit = getProductUnits(p).find((u) => u.nama === purUnitName) || {
+                      nama: p.satuan,
+                      isi: 1,
+                    };
                     setPurItems((prev) => {
-                      const existing = prev.find((i) => i.productId === p.id);
+                      const existing = prev.find((i) => i.productId === p.id && i.satuan === unit.nama);
                       if (existing) {
                         const nextQty = existing.qty + qty;
                         return prev.map((i) =>
-                          i.productId === p.id
+                          i.productId === p.id && i.satuan === unit.nama
                             ? { ...i, qty: nextQty, hargaBeli: buy, total: nextQty * buy }
                             : i
                         );
                       }
-                      return [...prev, { productId: p.id, kode: p.kode, nama: p.nama, satuan: p.satuan, qty, hargaBeli: buy, total: qty * buy }];
+                      return [
+                        ...prev,
+                        {
+                          productId: p.id,
+                          kode: p.kode,
+                          nama: p.nama,
+                          satuan: unit.nama,
+                          unitMultiplier: unit.isi,
+                          qty,
+                          hargaBeli: buy,
+                          total: qty * buy,
+                        },
+                      ];
                     });
                   }}
                   className="btn-primary w-full rounded-xl py-2 font-semibold"
@@ -898,6 +1143,20 @@ export const TransactionsPage: React.FC<TransactionsPageProps> = ({ initialSub, 
                 </button>
               </div>
             </div>
+            {(() => {
+              const found = products.find((p) => p.id === selectedProdId);
+              if (!found) return null;
+              const unit = getProductUnits(found).find((u) => u.nama === purUnitName);
+              if (!unit || unit.isi <= 1) return null;
+              const qty = Math.max(1, Number(purQty) || 1);
+              const buy = Math.max(0, Number(purBuyPrice) || 0);
+              return (
+                <div className="font-mono-tabular mb-3 rounded-lg bg-[var(--accent-soft)] px-3 py-1.5 text-[11px] font-semibold text-[var(--accent-primary)]">
+                  Konversi otomatis: {qty} {unit.nama} &times; {unit.isi} = +{qty * unit.isi} {found.satuan}
+                  {buy > 0 ? ` · HPP baru: ${formatRp(Math.round(buy / unit.isi))}/${found.satuan}` : ''}
+                </div>
+              );
+            })()}
 
             {/* Inline Quick-Add New Product */}
             {showQuickProd && (
@@ -964,6 +1223,7 @@ export const TransactionsPage: React.FC<TransactionsPageProps> = ({ initialSub, 
                         expired: '',
                       });
                       setSelectedProdId(created.id);
+                      setPurUnitName(created.satuan);
                       setPurBuyPrice(String(created.hargaBeli));
                       setShowQuickProd(false);
                       soundSuccess();
@@ -984,6 +1244,7 @@ export const TransactionsPage: React.FC<TransactionsPageProps> = ({ initialSub, 
                     <div className="truncate font-semibold">{pi.nama}</div>
                     <div className="font-mono-tabular text-[11px] text-[var(--text-secondary)]">
                       {pi.qty} {pi.satuan} × {formatRp(pi.hargaBeli)}
+                      {pi.unitMultiplier && pi.unitMultiplier > 1 ? ` (= +${pi.qty * pi.unitMultiplier} satuan kecil)` : ''}
                     </div>
                   </div>
                   <span className="font-mono-tabular font-bold">{formatRp(pi.total)}</span>

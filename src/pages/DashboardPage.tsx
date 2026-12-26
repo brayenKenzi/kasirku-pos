@@ -12,7 +12,9 @@ import {
   Wallet,
 } from 'lucide-react';
 import { formatRp, todayIso } from '../lib/format';
+import { getSaleNetHpp, getSaleNetTotal, getSaleReturnedAmount } from '../lib/pricing';
 import { useAppStore } from '../store/useAppStore';
+import { PriceCheckCard } from '../components/PriceCheckCard';
 
 interface DashboardPageProps {
   onNavigate: (tab: 'dashboard' | 'cashier' | 'transactions' | 'master' | 'reports' | 'settings', sub?: string) => void;
@@ -25,16 +27,13 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate, onOpen
 
   const stats = useMemo(() => {
     const todaySales = sales.filter((s) => s.tanggal === today && s.status !== 'Retur');
-    const omzetHariIni = todaySales.reduce((a, b) => a + b.total, 0);
-    const hppHariIni = todaySales.reduce(
-      (a, s) => a + s.items.reduce((x, i) => x + i.hargaBeli * i.qty, 0),
-      0
-    );
+    const omzetHariIni = todaySales.reduce((a, b) => a + getSaleNetTotal(b), 0);
+    const hppHariIni = todaySales.reduce((a, s) => a + getSaleNetHpp(s), 0);
     const labaKotor = omzetHariIni - hppHariIni;
 
     const totalPiutang = sales
-      .filter((s) => s.status === 'Belum Lunas')
-      .reduce((a, b) => a + (b.total - b.terbayar), 0);
+      .filter((s) => s.jenisBayar === 'Kredit' && s.status !== 'Retur')
+      .reduce((a, b) => a + Math.max(0, getSaleNetTotal(b) - b.terbayar), 0);
 
     const totalHutang = purchases
       .filter((p) => p.status === 'Belum Lunas')
@@ -107,6 +106,9 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate, onOpen
         })}
       </div>
 
+      {/* Quick Price Check / Display Harga */}
+      <PriceCheckCard />
+
       {/* Bento Middle */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
         <div className="surface-card p-5 lg:col-span-7">
@@ -141,7 +143,14 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate, onOpen
                         {s.metodeBayar} • {s.status}
                       </span>
                     </td>
-                    <td className="font-mono-tabular py-2.5 text-right font-bold">{formatRp(s.total)}</td>
+                    <td className="font-mono-tabular py-2.5 text-right font-bold">
+                      {formatRp(getSaleNetTotal(s))}
+                      {getSaleReturnedAmount(s) > 0 && s.status !== 'Retur' && (
+                        <div className="text-[10px] font-medium text-amber-500">
+                          Retur -{formatRp(getSaleReturnedAmount(s))}
+                        </div>
+                      )}
+                    </td>
                   </tr>
                 ))}
               </tbody>

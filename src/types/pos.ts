@@ -3,6 +3,13 @@ export type PayType = 'Tunai' | 'Kredit';
 export type PayMethod = 'Tunai' | 'QRIS' | 'Debit' | 'Transfer' | 'Kredit' | 'Split';
 export type UserRole = 'Master' | 'Supervisor' | 'Kasir' | 'Gudang';
 
+export interface ProductUnit {
+  nama: string; // e.g. 'RENCENG', 'PAK', 'LUSIN', 'SLOP', 'DUS', 'BAL', 'KARUNG'
+  isi: number; // conversion factor to smallest base unit (e.g. 10 PCS, 40 PCS)
+  hargaJual: number; // selling price for 1 unit of this tier
+  barcode?: string; // optional distinct barcode on packaging
+}
+
 export interface Product {
   id: string;
   kode: string;
@@ -15,6 +22,7 @@ export interface Product {
   minQtyGrosir?: number;
   satuanBesar?: string;
   isiSatuanBesar?: number;
+  satuanJual?: ProductUnit[];
   stok: number;
   stokMin: number;
   diskonPersen: number;
@@ -77,6 +85,7 @@ export interface SaleItem {
   unitMultiplier?: number;
   promoLabel?: string;
   promoDiscount?: number;
+  returnedQty?: number;
   total: number;
 }
 
@@ -119,7 +128,8 @@ export interface Sale {
   poinDipakai?: number;
   potonganPoin?: number;
   poinDidapat?: number;
-  status: 'Lunas' | 'Belum Lunas' | 'Retur';
+  returnedAmount?: number;
+  status: 'Lunas' | 'Belum Lunas' | 'Retur Sebagian' | 'Retur';
   operator: string;
 }
 
@@ -128,6 +138,7 @@ export interface PurchaseItem {
   kode: string;
   nama: string;
   satuan: string;
+  unitMultiplier?: number;
   qty: number;
   hargaBeli: number;
   total: number;
@@ -149,9 +160,6 @@ export interface Purchase {
   bayar: number;
   terbayar: number;
   cicilan?: InstallmentPayment[];
-  poinDipakai?: number;
-  potonganPoin?: number;
-  poinDidapat?: number;
   status: 'Lunas' | 'Belum Lunas' | 'Retur';
   operator: string;
 }
@@ -276,4 +284,7 @@ export interface StoreSettings {
   poinAktif?: boolean;
   poinPerRupiah?: number;
   nilaiTukarPoin?: number;
+  qrisImageDataUrl?: string;
+  qrisPayload?: string;
+  qrisMode?: 'static_image' | 'dynamic_payload';
 }

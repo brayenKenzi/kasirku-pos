@@ -1,6 +1,18 @@
 import { describe, expect, it } from 'vitest';
-import { calcCartTotals, calcEarnedPoints, calcLineItem } from '../pricing';
-import type { Product, PromoRule } from '../../types/pos';
+import {
+  calcCartTotals,
+  calcEarnedPoints,
+  calcLineItem,
+  findProductByCode,
+  formatStockBreakdown,
+  getProductUnits,
+  getSaleItemNetQty,
+  getSaleNetHpp,
+  getSaleNetTotal,
+  getSaleReturnedAmount,
+  roundStock,
+} from '../pricing';
+import type { Product, PromoRule, Sale } from '../../types/pos';
 
 const baseProduct: Product = {
   id: 'p1',
@@ -154,5 +166,136 @@ describe('calcCartTotals & calcEarnedPoints', () => {
     expect(calcEarnedPoints(55000, 10000, true, true)).toBe(5);
     expect(calcEarnedPoints(55000, 10000, true, false)).toBe(0);
     expect(calcEarnedPoints(55000, 10000, false, true)).toBe(0);
+  });
+});
+
+describe('kelontong grosir multi-unit tiers', () => {
+  const kelontongProduct: Product = {
+    ...baseProduct,
+    satuanJual: [
+      { nama: 'RENCENG', isi: 10, hargaJual: 32000, barcode: '899100100110' },
+      { nama: 'DUS', isi: 40, hargaJual: 120000, barcode: '899100100140' },
+    ],
+    stok: 95,
+  };
+
+  it('lists PCS, RENCENG, and DUS sorted by isi', () => {
+    const units = getProductUnits(kelontongProduct);
+    expect(units.map((u) => `${u.nama}:${u.isi}`)).toEqual([
+      'PCS:1',
+      'RENCENG:10',
+      'DUS:40',
+    ]);
+  });
+
+  it('computes exact tier price, stockUnits, and HPP unitCost for RENCENG and DUS', () => {
+    const rc = calcLineItem({ product: kelontongProduct, qty: 2, selectedUnitName: 'RENCENG', today });
+    expect(rc.unitLabel).toBe('RENCENG');
+    expect(rc.unitMultiplier).toBe(10);
+    expect(rc.stockUnits).toBe(20);
+    expect(rc.unitPrice).toBe(32000);
+    expect(rc.unitCost).toBe(2700 * 10);
+    expect(rc.total).toBe(64000);
+
+    const dus = calcLineItem({ product: kelontongProduct, qty: 1, selectedUnitName: 'DUS', today });
+    expect(dus.unitLabel).toBe('DUS');
+    expect(dus.unitMultiplier).toBe(40);
+    expect(dus.stockUnits).toBe(40);
+    expect(dus.unitPrice).toBe(120000);
+    expect(dus.unitCost).toBe(2700 * 40);
+    expect(dus.total).toBe(120000);
+  });
+
+  it('matches packaging barcodes and returns target unit name', () => {
+    const foundDus = findProductByCode([kelontongProduct], '899100100140');
+    expect(foundDus?.product.id).toBe(kelontongProduct.id);
+    expect(foundDus?.unitName).toBe('DUS');
+
+    const foundBase = findProductByCode([kelontongProduct], '8991001001');
+    expect(foundBase?.product.id).toBe(kelontongProduct.id);
+    expect(foundBase?.unitName).toBeUndefined();
+  });
+
+  it('formats stock breakdown into largest unit + remainder', () => {
+    expect(formatStockBreakdown(kelontongProduct)).toBe('2 DUS + 15 PCS');
+    expect(formatStockBreakdown({ ...kelontongProduct, stok: 80 })).toBe('2 DUS');
+    expect(formatStockBreakdown({ ...kelontongProduct, stok: 12 })).toBeNull();
+  });
+
+  it('supports decimal quantities cleanly without float drift', () => {
+    const rice: Product = { ...baseProduct, nama: 'BERAS PREMIUM', satuan: 'KG', hargaBeli: 13000, hargaJual: 15500, stok: 50 };
+    const half = calcLineItem({ product: rice, qty: 0.5, today });
+    expect(half.total).toBe(7750);
+    expect(half.stockUnits).toBe(0.5);
+    const quarter = calcLineItem({ product: rice, qty: 1.25, today });
+    expect(quarter.total).toBe(19375);
+    expect(roundStock(0.1 + 0.2)).toBe(0.3);
+  });
+});
+
+describe('net-sale partial return accounting helpers', () => {
+  const baseSale: Sale = {
+    id: 's1',
+    faktur: 'PJL-100',
+    tanggal: '2026-12-26',
+    waktu: '10:00',
+    jenisBayar: 'Tunai',
+    metodeBayar: 'Tunai',
+    nhari: 0,
+    jatuhTempo: '2026-12-26',
+    pelanggan: 'Umum',
+    sales: '-',
+    items: [
+      {
+        productId: 'p1',
+        kode: 'BRG1',
+        nama: 'ITEM A',
+        satuan: 'PCS',
+        qty: 4,
+        hargaBeli: 5000,
+        hargaJual: 10000,
+        diskonPersen: 0,
+        returnedQty: 1,
+        total: 40000,
+      },
+      {
+        productId: 'p2',
+        kode: 'BRG2',
+        nama: 'ITEM B',
+        satuan: 'PCS',
+        qty: 2,
+        hargaBeli: 10000,
+        hargaJual: 15000,
+        diskonPersen: 0,
+        total: 30000,
+      },
+    ],
+    subtotal: 70000,
+    diskonPersen: 0,
+    diskonNominal: 0,
+    pajakNominal: 0,
+    total: 70000,
+    bayar: 70000,
+    kembali: 0,
+    terbayar: 70000,
+    status: 'Retur Sebagian',
+    operator: 'Master',
+  };
+
+  it('derives returnedAmount from returnedQty for legacy partial returns', () => {
+    expect(getSaleItemNetQty(baseSale.items[0])).toBe(3);
+    expect(getSaleReturnedAmount(baseSale)).toBe(10000);
+    expect(getSaleNetTotal(baseSale)).toBe(60000);
+    expect(getSaleNetHpp(baseSale)).toBe(3 * 5000 + 2 * 10000);
+  });
+
+  it('uses explicit returnedAmount when present and returns 0 on full Retur', () => {
+    const withExplicit: Sale = { ...baseSale, returnedAmount: 12000 };
+    expect(getSaleNetTotal(withExplicit)).toBe(58000);
+
+    const fullRetur: Sale = { ...baseSale, status: 'Retur' };
+    expect(getSaleReturnedAmount(fullRetur)).toBe(70000);
+    expect(getSaleNetTotal(fullRetur)).toBe(0);
+    expect(getSaleNetHpp(fullRetur)).toBe(0);
   });
 });

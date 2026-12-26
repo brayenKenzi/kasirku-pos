@@ -1,4 +1,5 @@
 import { todayIso } from './format';
+import type { Product, ProductUnit } from '../types/pos';
 
 export type ExcelColumnType = 'text' | 'number' | 'currency' | 'percent';
 
@@ -203,4 +204,168 @@ export function getDatePresetRange(preset: 'today' | '7d' | 'month' | 'all'): { 
     return { from: `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`, to };
   }
   return { from: '2020-01-01', to };
+}
+
+const IMPORT_HEADERS = [
+  'Kode',
+  'Nama Barang',
+  'Kategori',
+  'Stok',
+  'Satuan',
+  'Harga Beli',
+  'Harga Jual',
+  'Harga Grosir',
+  'Min Qty Grosir',
+  'Satuan Besar',
+  'Isi Satuan Besar',
+  'Harga Satuan Besar',
+  'Suplier',
+  'Lokasi',
+];
+
+export async function downloadProductImportTemplate(storeName: string): Promise<void> {
+  const { default: ExcelJS } = await import('exceljs');
+  const wb = new ExcelJS.Workbook();
+  wb.creator = storeName || 'KasirKu';
+  const ws = wb.addWorksheet('Template Barang', {
+    views: [{ state: 'frozen', ySplit: 1 }],
+  });
+
+  const headerRow = ws.addRow(IMPORT_HEADERS);
+  headerRow.height = 24;
+  headerRow.eachCell((cell) => {
+    cell.font = { name: 'Calibri', size: 11, bold: true, color: { argb: 'FFFFFFFF' } };
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: TEAL_HEADER } };
+    cell.alignment = { vertical: 'middle', horizontal: 'center' };
+    cell.border = {
+      top: { style: 'thin', color: { argb: BORDER_COLOR } },
+      bottom: { style: 'thin', color: { argb: BORDER_COLOR } },
+      left: { style: 'thin', color: { argb: BORDER_COLOR } },
+      right: { style: 'thin', color: { argb: BORDER_COLOR } },
+    };
+  });
+
+  ws.addRow([
+    '8991009901',
+    'BERAS PREMIUM 1 KG',
+    'SEMBAKO',
+    25.5,
+    'KG',
+    13000,
+    15500,
+    14800,
+    10,
+    'KARUNG',
+    25,
+    360000,
+    'PT Sumber Pangan',
+    'Rak S-1',
+  ]);
+  ws.addRow([
+    '8991009902',
+    'INDOMIE SOTO MIE 70G',
+    'MAKANAN',
+    80,
+    'PCS',
+    2700,
+    3500,
+    3100,
+    10,
+    'DUS',
+    40,
+    120000,
+    'PT Indofood Distribusi',
+    'Rak B-2',
+  ]);
+
+  const widths = [16, 28, 16, 10, 10, 13, 13, 13, 14, 14, 16, 18, 22, 12];
+  widths.forEach((w, idx) => {
+    ws.getColumn(idx + 1).width = w;
+  });
+
+  const buffer = await wb.xlsx.writeBuffer();
+  const blob = new Blob([buffer], {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `Template_Import_Barang_KasirKu.xlsx`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+export async function parseProductsFromExcel(file: File): Promise<Omit<Product, 'id'>[]> {
+  const { default: ExcelJS } = await import('exceljs');
+  const wb = new ExcelJS.Workbook();
+  const arrayBuf = await file.arrayBuffer();
+  await wb.xlsx.load(arrayBuf);
+  const ws = wb.worksheets[0];
+  if (!ws) return [];
+
+  const getCellText = (row: import('exceljs').Row, col: number): string => {
+    const val = row.getCell(col).value;
+    if (val === null || val === undefined) return '';
+    if (typeof val === 'object' && 'result' in val && val.result !== undefined) {
+      return String(val.result).trim();
+    }
+    if (typeof val === 'object' && 'text' in val && val.text !== undefined) {
+      return String(val.text).trim();
+    }
+    return String(val).trim();
+  };
+
+  const toNum = (s: string, fallback = 0): number => {
+    const cleaned = s.replace(/[^0-9.,-]/g, '').replace(',', '.');
+    const n = Number(cleaned);
+    return isNaN(n) ? fallback : n;
+  };
+
+  const results: Omit<Product, 'id'>[] = [];
+  ws.eachRow((row, rowNumber) => {
+    if (rowNumber === 1) return;
+    const kode = getCellText(row, 1);
+    const nama = getCellText(row, 2);
+    if (!kode || !nama) return;
+
+    const kategori = (getCellText(row, 3) || 'LAINNYA').toUpperCase();
+    const stok = Math.max(0, toNum(getCellText(row, 4), 0));
+    const satuan = (getCellText(row, 5) || 'PCS').toUpperCase();
+    const hargaBeli = Math.max(0, Math.round(toNum(getCellText(row, 6), 0)));
+    const hargaJual = Math.max(0, Math.round(toNum(getCellText(row, 7), 0)));
+    const hargaGrosir = Math.round(toNum(getCellText(row, 8), 0)) || undefined;
+    const minQtyGrosir = Math.round(toNum(getCellText(row, 9), 0)) || undefined;
+    const satuanBesar = getCellText(row, 10).toUpperCase() || undefined;
+    const isiSatuanBesar = Math.round(toNum(getCellText(row, 11), 0)) || undefined;
+    const hargaSatuanBesar = Math.round(toNum(getCellText(row, 12), 0)) || undefined;
+    const suplier = getCellText(row, 13);
+    const lokasi = getCellText(row, 14);
+
+    let satuanJual: ProductUnit[] | undefined;
+    if (satuanBesar && isiSatuanBesar && isiSatuanBesar > 1 && hargaSatuanBesar && hargaSatuanBesar > 0) {
+      satuanJual = [{ nama: satuanBesar, isi: isiSatuanBesar, hargaJual: hargaSatuanBesar }];
+    }
+
+    results.push({
+      kode,
+      nama,
+      kategori,
+      stok,
+      satuan,
+      hargaBeli,
+      hargaJual,
+      hargaGrosir,
+      minQtyGrosir,
+      satuanBesar,
+      isiSatuanBesar,
+      satuanJual,
+      stokMin: 5,
+      diskonPersen: 0,
+      suplier,
+      lokasi,
+      expired: '',
+    });
+  });
+
+  return results;
 }

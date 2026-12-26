@@ -255,7 +255,7 @@ export function App() {
               </div>
             </div>
             <div className="mt-6 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3.5 py-2.5 text-xs text-[var(--text-secondary)]">
-              PIN Default &rarr; Master <strong className="font-mono-tabular text-[var(--text-primary)]">123456</strong> · SPV <strong className="font-mono-tabular text-[var(--text-primary)]">111111</strong> · Kasir <strong className="font-mono-tabular text-[var(--text-primary)]">000000</strong>
+              Gunakan keyboard (<strong className="font-mono-tabular text-[var(--text-primary)]">0-9</strong>, <strong className="font-mono-tabular text-[var(--text-primary)]">&uarr;/&darr;</strong>, <strong className="font-mono-tabular text-[var(--text-primary)]">Enter</strong>) atau klik tombol angka untuk login.
             </div>
           </div>
 

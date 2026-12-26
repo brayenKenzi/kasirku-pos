@@ -8,6 +8,7 @@ import {
   Download,
   Gift,
   Image as ImageIcon,
+  MessageCircle,
   Monitor,
   Printer,
   Shield,
@@ -16,6 +17,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { formatRp, soundBeep, soundError, soundSuccess, todayIso, triggerPrint } from '../lib/format';
+import { openWhatsApp } from '../lib/whatsapp';
 import { isTauriDesktop, listInstalledPrinters, openCashDrawer, printSaleReceipt } from '../lib/receipt';
 import {
   getDesktopStorageInfo,
@@ -28,6 +30,7 @@ import { BarcodeSvg } from '../components/BarcodeSvg';
 import { OperatorManager } from '../components/OperatorManager';
 import { PromoPointsManager } from '../components/PromoPointsManager';
 import { AuditLogView } from '../components/AuditLogView';
+import { QrisSettingsCard } from '../components/QrisSettingsCard';
 import { useUiStore } from '../components/UiFeedback';
 import type { PaperSize, Product } from '../types/pos';
 
@@ -113,9 +116,16 @@ export const SettingsPage: React.FC = () => {
   // Opname
   const [opnameQty, setOpnameQty] = useState<Record<string, string>>({});
   const [opnameReason, setOpnameReason] = useState<Record<string, string>>({});
+  const [opnameScan, setOpnameScan] = useState('');
+  const [opnameScanMode, setOpnameScanMode] = useState<'count' | 'find'>('count');
+  const [lastOpnameScanId, setLastOpnameScanId] = useState<string | null>(null);
+  const [lastOpnameScanTs, setLastOpnameScanTs] = useState(0);
+  const opnameRowRefs = useRef<Record<string, HTMLTableRowElement | null>>({});
+  const opnameInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
 
   // Barcode Print State
   const [bcSearch, setBcSearch] = useState('');
+  const [bulkBcQty, setBulkBcQty] = useState('1');
   const [bcCopies, setBcCopies] = useState<Record<string, number>>(() => {
     const init: Record<string, number> = {};
     products.slice(0, 4).forEach((p) => {
@@ -144,6 +154,56 @@ export const SettingsPage: React.FC = () => {
       setDisplayProd(null);
     }
   };
+
+  const handleOpnameScanSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = opnameScan.trim();
+    if (!raw) return;
+    let addQty = 1;
+    let kode = raw;
+    if (raw.includes('*')) {
+      const [qStr, kStr] = raw.split('*');
+      const parsed = parseInt(qStr, 10);
+      if (!isNaN(parsed) && parsed > 0 && kStr) {
+        addQty = parsed;
+        kode = kStr.trim();
+      }
+    }
+    const found = products.find(
+      (p) => p.kode.toLowerCase() === kode.toLowerCase() || p.nama.toLowerCase() === kode.toLowerCase()
+    );
+    if (!found) {
+      soundError();
+      toast(`Barang "${kode}" tidak ditemukan`, 'error');
+      setOpnameScan('');
+      return;
+    }
+    soundBeep();
+    setLastOpnameScanId(found.id);
+    setLastOpnameScanTs(Date.now());
+    if (opnameScanMode === 'count') {
+      const current = opnameQty[found.id] !== undefined ? Number(opnameQty[found.id]) || 0 : 0;
+      const next = current + addQty;
+      setOpnameQty((prev) => ({ ...prev, [found.id]: String(next) }));
+      toast(`${found.nama} → hitungan fisik: ${next} ${found.satuan}`, 'info');
+    } else {
+      setTimeout(() => opnameInputRefs.current[found.id]?.focus(), 50);
+    }
+    setTimeout(() => {
+      opnameRowRefs.current[found.id]?.scrollIntoView({ block: 'nearest' });
+    }, 30);
+    setOpnameScan('');
+  };
+
+  const barcodeFilteredProducts = useMemo(
+    () =>
+      products.filter(
+        (p) =>
+          p.nama.toLowerCase().includes(bcSearch.toLowerCase()) ||
+          p.kode.toLowerCase().includes(bcSearch.toLowerCase())
+      ),
+    [products, bcSearch]
+  );
 
   const barcodeLabelsToPrint = useMemo(() => {
     const list: Product[] = [];
@@ -192,7 +252,7 @@ export const SettingsPage: React.FC = () => {
           { id: 'aplikasi', label: 'Aplikasi & Backup', icon: Building2 },
           { id: 'opname', label: 'Stok Opname', icon: ClipboardCheck },
           { id: 'barcode', label: 'Cetak Barcode', icon: Barcode },
-          { id: 'printer', label: 'Printer & Pajak', icon: Printer },
+          { id: 'printer', label: 'Printer, QRIS & Pajak', icon: Printer },
           { id: 'promo', label: 'Promo & Poin', icon: Gift },
           ...(currentUser?.role === 'Master' || currentUser?.role === 'Supervisor'
             ? [{ id: 'audit', label: 'Audit Log', icon: ShieldAlert }]
@@ -297,6 +357,38 @@ export const SettingsPage: React.FC = () => {
               >
                 <Check className="h-4 w-4" /> {saved ? 'Tersimpan!' : 'Simpan Pengaturan'}
               </button>
+
+              {/* Developer / About Card */}
+              <div className="mt-4 rounded-2xl border border-[var(--accent-border)] bg-[var(--accent-soft)]/60 p-4 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--accent-primary)]">
+                      Tentang &amp; Pembuat Software
+                    </div>
+                    <div className="mt-1 text-sm font-bold text-[var(--text-primary)]">
+                      Mototanoban Smart Services
+                    </div>
+                    <div className="mt-0.5 text-[var(--text-secondary)]">
+                      Kotamobagu, Sulawesi Utara
+                    </div>
+                    <div className="font-mono-tabular mt-0.5 font-semibold text-[var(--text-primary)]">
+                      Telp / WA: 0851-5652-5848
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openWhatsApp(
+                        '085156525848',
+                        'Halo Mototanoban Smart Services, saya ingin berkonsultasi terkait aplikasi KasirKu POS.'
+                      )
+                    }
+                    className="ui-btn flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 font-semibold text-white hover:bg-emerald-500"
+                  >
+                    <MessageCircle className="h-4 w-4" /> Hubungi WA
+                  </button>
+                </div>
+              </div>
             </div>
 
             <div className="space-y-4 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/50 p-5">
@@ -452,9 +544,85 @@ export const SettingsPage: React.FC = () => {
         )}
 
         {sub === 'opname' && (
-          <div className="space-y-6">
+          <div className="space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-lg font-bold">Stok Opname &amp; Berita Acara Selisih</h2>
+                <p className="text-xs text-[var(--text-secondary)]">
+                  Scan barcode tiap barang untuk audit cepat, atau ubah angka fisik secara manual.
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2 text-xs">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpnameQty({});
+                    setOpnameReason({});
+                    setLastOpnameScanId(null);
+                    toast('Hitungan opname direset ke stok sistem', 'info');
+                  }}
+                  className="ui-btn rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2 font-semibold hover:border-[var(--accent-border)]"
+                >
+                  Reset Hitungan
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    let count = 0;
+                    for (const p of products) {
+                      if (opnameQty[p.id] === undefined) continue;
+                      const fisikVal = Number(opnameQty[p.id]);
+                      if (!isNaN(fisikVal) && fisikVal !== p.stok) {
+                        opnameStock(p.id, fisikVal, opnameReason[p.id] || 'Audit Stok Opname');
+                        count++;
+                      }
+                    }
+                    if (count > 0) {
+                      setOpnameQty({});
+                      setOpnameReason({});
+                      soundSuccess();
+                      toast(`${count} barang berhasil disesuaikan stoknya!`);
+                    } else {
+                      toast('Tidak ada selisih stok untuk disimpan.', 'info');
+                    }
+                  }}
+                  className="btn-primary rounded-xl px-3.5 py-2 font-semibold"
+                >
+                  Simpan Semua Selisih
+                </button>
+              </div>
+            </div>
+
+            {/* Barcode Scanner Bar for Opname Audit */}
+            <form
+              onSubmit={handleOpnameScanSubmit}
+              className="flex flex-wrap items-center gap-2 rounded-2xl border border-[var(--accent-border)] bg-[var(--accent-soft)] p-3"
+            >
+              <Barcode className="h-5 w-5 shrink-0 text-[var(--accent-primary)]" />
+              <input
+                value={opnameScan}
+                onChange={(e) => setOpnameScan(e.target.value)}
+                placeholder="Scan barcode atau ketik Qty*Kode (mis: 5*BRG0002) lalu Enter..."
+                className="font-mono-tabular min-w-[220px] flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2 text-sm outline-none focus:border-[var(--accent-primary)]"
+                autoFocus
+              />
+              <select
+                value={opnameScanMode}
+                onChange={(e) => setOpnameScanMode(e.target.value as 'count' | 'find')}
+                className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs font-semibold"
+              >
+                <option value="count">Mode Hitung (+1 per scan)</option>
+                <option value="find">Mode Cari &amp; Edit Manual</option>
+              </select>
+              <button
+                type="submit"
+                className="rounded-xl bg-[var(--accent-primary)] px-4 py-2 text-xs font-semibold text-white"
+              >
+                Scan / Audit
+              </button>
+            </form>
+
             <div>
-              <h2 className="mb-3 text-lg font-bold">Stok Opname &amp; Berita Acara Selisih</h2>
               <table className="w-full text-left text-xs">
                 <thead className="border-b border-[var(--border-subtle)] text-[var(--text-secondary)]">
                   <tr>
@@ -471,13 +639,23 @@ export const SettingsPage: React.FC = () => {
                   {products.map((p) => {
                     const fisikVal = opnameQty[p.id] !== undefined ? Number(opnameQty[p.id]) : p.stok;
                     const diff = fisikVal - p.stok;
+                    const isLastScanned = lastOpnameScanId === p.id;
                     return (
-                      <tr key={p.id}>
+                      <tr
+                        key={`${p.id}-${isLastScanned ? lastOpnameScanTs : 'row'}`}
+                        ref={(el) => {
+                          opnameRowRefs.current[p.id] = el;
+                        }}
+                        className={isLastScanned ? 'animate-flash-green bg-[var(--accent-soft)]/60' : ''}
+                      >
                         <td className="font-mono-tabular py-2.5">{p.kode}</td>
                         <td className="py-2.5 font-medium">{p.nama}</td>
                         <td className="font-mono-tabular py-2.5 text-center font-bold">{p.stok}</td>
                         <td className="py-2.5 text-center">
                           <input
+                            ref={(el) => {
+                              opnameInputRefs.current[p.id] = el;
+                            }}
                             type="number"
                             value={opnameQty[p.id] ?? String(p.stok)}
                             onChange={(e) => setOpnameQty({ ...opnameQty, [p.id]: e.target.value })}
@@ -572,8 +750,8 @@ export const SettingsPage: React.FC = () => {
               </div>
             </div>
 
-            {/* Label Display Options */}
-            <div className="flex flex-wrap items-center gap-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-4 py-2.5 text-xs">
+            {/* Label Display Options & Bulk Quantity */}
+            <div className="flex flex-wrap items-center gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-4 py-2.5 text-xs">
               {[
                 { key: 'showStore', label: 'Nama Toko' },
                 { key: 'showName', label: 'Nama Barang' },
@@ -589,6 +767,53 @@ export const SettingsPage: React.FC = () => {
                   {opt.label}
                 </label>
               ))}
+              <div className="h-4 w-px bg-[var(--border-subtle)]" />
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[var(--text-secondary)]">Set Semua:</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={100}
+                  value={bulkBcQty}
+                  onChange={(e) => setBulkBcQty(e.target.value)}
+                  className="font-mono-tabular w-14 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-center font-bold"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const qty = Math.min(100, Math.max(0, Number(bulkBcQty) || 0));
+                    const next: Record<string, number> = { ...bcCopies };
+                    for (const p of barcodeFilteredProducts) next[p.id] = qty;
+                    setBcCopies(next);
+                    toast(`Jumlah cetak ${barcodeFilteredProducts.length} barang diset ke ${qty}`, 'info');
+                  }}
+                  className="rounded-lg bg-[var(--accent-primary)] px-2.5 py-1 font-semibold text-white"
+                >
+                  Terapkan
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next: Record<string, number> = { ...bcCopies };
+                    for (const p of barcodeFilteredProducts) next[p.id] = Math.min(100, Math.max(0, p.stok));
+                    setBcCopies(next);
+                    toast('Jumlah cetak disesuaikan dengan stok masing-masing barang', 'info');
+                  }}
+                  className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 font-semibold hover:border-[var(--accent-border)]"
+                >
+                  Sesuai Stok
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBcCopies({});
+                    toast('Semua jumlah cetak direset ke 0', 'info');
+                  }}
+                  className="rounded-lg border border-rose-500/30 px-2.5 py-1 font-semibold text-rose-400 hover:bg-rose-500/10"
+                >
+                  Reset (0)
+                </button>
+              </div>
               <input
                 value={bcSearch}
                 onChange={(e) => setBcSearch(e.target.value)}
@@ -605,9 +830,7 @@ export const SettingsPage: React.FC = () => {
                     <tr><th className="px-3 py-2">Barang</th><th className="px-3 py-2 text-center">Jumlah Cetak</th></tr>
                   </thead>
                   <tbody className="divide-y divide-[var(--border-subtle)]">
-                    {products
-                      .filter((p) => p.nama.toLowerCase().includes(bcSearch.toLowerCase()) || p.kode.toLowerCase().includes(bcSearch.toLowerCase()))
-                      .map((p) => (
+                    {barcodeFilteredProducts.map((p) => (
                         <tr key={p.id}>
                           <td className="px-3 py-2">
                             <div className="font-semibold">{p.nama}</div>
@@ -671,7 +894,8 @@ export const SettingsPage: React.FC = () => {
         )}
 
         {sub === 'printer' && (
-          <div className="max-w-lg space-y-4 text-sm">
+          <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+          <div className="space-y-4 text-sm">
             <h2 className="text-lg font-bold">Pengaturan Printer &amp; Pajak (PPN)</h2>
             <div>
               <label className="mb-1 block text-xs text-[var(--text-secondary)]">Ukuran Kertas Struk Default</label>
@@ -856,6 +1080,8 @@ export const SettingsPage: React.FC = () => {
               />
               <span>Aktifkan PPN otomatis ({settings.pajakPersen}%) di Kasir</span>
             </label>
+          </div>
+          <QrisSettingsCard />
           </div>
         )}
 

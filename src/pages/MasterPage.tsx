@@ -15,11 +15,17 @@ import {
   X,
 } from 'lucide-react';
 import { formatRp, soundSuccess, todayIso } from '../lib/format';
-import { exportStyledExcel } from '../lib/excel';
+import {
+  downloadProductImportTemplate,
+  exportStyledExcel,
+  parseProductsFromExcel,
+} from '../lib/excel';
+import { formatStockBreakdown, getProductUnits } from '../lib/pricing';
 import { useAppStore } from '../store/useAppStore';
 import { useUiStore } from '../components/UiFeedback';
 import { MoneyInput } from '../components/MoneyInput';
-import type { Product, UserRole } from '../types/pos';
+import { ProductUnitEditor } from '../components/ProductUnitEditor';
+import type { Product, ProductUnit, UserRole } from '../types/pos';
 
 type MasterSub = 'barang' | 'kartustok' | 'suplier' | 'pelanggan' | 'sales' | 'karyawan';
 
@@ -79,6 +85,53 @@ export const MasterPage: React.FC<{ initialSub?: string }> = ({ initialSub }) =>
     lokasi: '',
     expired: '',
   });
+  const [pUnits, setPUnits] = useState<ProductUnit[]>([]);
+  const [inputMode, setInputMode] = useState<'satuan' | 'dus'>('satuan');
+  const [bulkForm, setBulkForm] = useState({
+    kemasan: 'DUS',
+    isi: '40',
+    qtyKemasan: '1',
+    hargaBeliKemasan: '',
+    hargaJualKemasan: '',
+  });
+  const kodeInputRef = useRef<HTMLInputElement>(null);
+
+  const applyBulkCalc = (nextBulk: typeof bulkForm, overridePct?: string) => {
+    setBulkForm(nextBulk);
+    const isi = Math.max(2, Number(nextBulk.isi) || 1);
+    const qtyKem = Math.max(0, Number(nextBulk.qtyKemasan) || 0);
+    const beliKem = Number(nextBulk.hargaBeliKemasan) || 0;
+    const jualKemInput = Number(nextBulk.hargaJualKemasan) || 0;
+    const totalBaseStock = qtyKem * isi;
+    const beliPerBase = beliKem > 0 ? Math.round(beliKem / isi) : 0;
+    const marginPct =
+      overridePct !== undefined
+        ? Number(overridePct) || 0
+        : Number(pForm.persenUntung) || 20;
+    const jualPerBase = beliPerBase > 0 ? Math.round(beliPerBase * (1 + marginPct / 100)) : 0;
+
+    setPForm((prev) => ({
+      ...prev,
+      stok: String(totalBaseStock),
+      hargaBeli: beliPerBase > 0 ? String(beliPerBase) : prev.hargaBeli,
+      hargaJual: jualPerBase > 0 ? String(jualPerBase) : prev.hargaJual,
+      persenUntung: beliPerBase > 0 ? String(marginPct) : prev.persenUntung,
+    }));
+
+    if (beliKem > 0 || jualKemInput > 0) {
+      const kemasanName = (nextBulk.kemasan || 'DUS').trim().toUpperCase();
+      const targetJualKem = jualKemInput > 0 ? jualKemInput : Math.round(beliKem * 1.1);
+      setPUnits((prev) => {
+        const idx = prev.findIndex((u) => u.nama.trim().toUpperCase() === kemasanName);
+        if (idx >= 0) {
+          return prev.map((u, i) =>
+            i === idx ? { ...u, nama: kemasanName, isi, hargaJual: targetJualKem } : u
+          );
+        }
+        return [...prev, { nama: kemasanName, isi, hargaJual: targetJualKem, barcode: '' }];
+      });
+    }
+  };
 
   const [showEntityModal, setShowEntityModal] = useState(false);
   const [editingEntityId, setEditingEntityId] = useState<string | null>(null);
@@ -143,6 +196,9 @@ export const MasterPage: React.FC<{ initialSub?: string }> = ({ initialSub }) =>
       lokasi: '',
       expired: '',
     });
+    setPUnits([]);
+    setInputMode('satuan');
+    setBulkForm({ kemasan: 'DUS', isi: '40', qtyKemasan: '1', hargaBeliKemasan: '', hargaJualKemasan: '' });
     setShowProdModal(true);
   };
 
@@ -166,20 +222,41 @@ export const MasterPage: React.FC<{ initialSub?: string }> = ({ initialSub }) =>
       lokasi: p.lokasi,
       expired: p.expired,
     });
+    const existingTiers = getProductUnits(p)
+      .filter((u) => !u.isBase)
+      .map((u) => ({ nama: u.nama, isi: u.isi, hargaJual: u.hargaJual, barcode: u.barcode || '' }));
+    setPUnits(existingTiers);
     setShowProdModal(true);
   };
 
-  const handleSaveProduct = (e: React.FormEvent) => {
-    e.preventDefault();
+  const saveProductInternal = (keepOpen: boolean) => {
+    if (!pForm.nama.trim()) {
+      toast('Nama barang wajib diisi!', 'error');
+      return;
+    }
+    const cleanUnits: ProductUnit[] = pUnits
+      .map((u) => ({
+        nama: u.nama.trim().toUpperCase(),
+        isi: Math.round(Number(u.isi) || 0),
+        hargaJual: Math.round(Number(u.hargaJual) || 0),
+        barcode: u.barcode?.trim() || undefined,
+      }))
+      .filter((u) => u.nama && u.isi > 1 && u.hargaJual > 0)
+      .sort((a, b) => a.isi - b.isi);
+    const largest = cleanUnits.length > 0 ? cleanUnits[cleanUnits.length - 1] : undefined;
+
     const payload = {
       kode: pForm.kode.trim() || `BRG${Date.now().toString().slice(-4)}`,
       nama: pForm.nama.trim(),
       kategori: pForm.kategori.trim() || 'UMUM',
-      satuan: pForm.satuan.trim() || 'PCS',
+      satuan: (pForm.satuan.trim() || 'PCS').toUpperCase(),
       hargaBeli: Number(pForm.hargaBeli) || 0,
       hargaJual: Number(pForm.hargaJual) || 0,
       hargaGrosir: Number(pForm.hargaGrosir) || undefined,
       minQtyGrosir: Number(pForm.minQtyGrosir) || undefined,
+      satuanBesar: largest?.nama,
+      isiSatuanBesar: largest?.isi,
+      satuanJual: cleanUnits.length > 0 ? cleanUnits : undefined,
       stok: Number(pForm.stok) || 0,
       stokMin: Number(pForm.stokMin) || 5,
       diskonPersen: Number(pForm.diskonPersen) || 0,
@@ -190,13 +267,60 @@ export const MasterPage: React.FC<{ initialSub?: string }> = ({ initialSub }) =>
     if (editingProd) updateProduct(editingProd.id, payload);
     else addProduct(payload);
     soundSuccess();
+
+    if (keepOpen && !editingProd) {
+      toast(`"${payload.nama}" disimpan! Siap input barang berikutnya.`);
+      const nextNum = String(products.length + 2).padStart(4, '0');
+      setPForm((prev) => ({
+        ...prev,
+        kode: `BRG${nextNum}`,
+        nama: '',
+        hargaBeli: '',
+        hargaJual: '',
+        hargaGrosir: '',
+        minQtyGrosir: '',
+        stok: inputMode === 'dus' ? '0' : '10',
+        expired: '',
+      }));
+      setPUnits([]);
+      setBulkForm((prev) => ({
+        ...prev,
+        qtyKemasan: '1',
+        hargaBeliKemasan: '',
+        hargaJualKemasan: '',
+      }));
+      setTimeout(() => kodeInputRef.current?.focus(), 0);
+      return;
+    }
+
     toast(editingProd ? 'Barang diperbarui' : 'Barang ditambahkan');
     setShowProdModal(false);
   };
 
-  const handleCsvImport = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleSaveProduct = (e: React.FormEvent) => {
+    e.preventDefault();
+    saveProductInternal(false);
+  };
+
+  const handleCsvImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    e.target.value = '';
+    if (file.name.toLowerCase().endsWith('.xlsx')) {
+      try {
+        const rows = await parseProductsFromExcel(file);
+        if (rows.length === 0) {
+          toast('File Excel kosong atau format kolom tidak sesuai template', 'error');
+          return;
+        }
+        const added = importProductsBulk(rows);
+        soundSuccess();
+        toast(`Berhasil import ${added} barang baru dari Excel!`);
+      } catch (err) {
+        toast(`Gagal membaca file Excel: ${String(err)}`, 'error');
+      }
+      return;
+    }
     const reader = new FileReader();
     reader.onload = () => {
       const text = String(reader.result || '');
@@ -227,7 +351,6 @@ export const MasterPage: React.FC<{ initialSub?: string }> = ({ initialSub }) =>
       toast(`Berhasil import ${added} barang baru`);
     };
     reader.readAsText(file);
-    e.target.value = '';
   };
 
   const openEntityNew = () => {
@@ -256,8 +379,15 @@ export const MasterPage: React.FC<{ initialSub?: string }> = ({ initialSub }) =>
       else addSalesPerson({ kode: `SLS-${salesPeople.length + 1}`, nama: eForm.nama, telepon: eForm.telepon, komisiPersen: Number(eForm.extra) || 2 });
     } else if (sub === 'karyawan') {
       const role = (eForm.extra as UserRole) || 'Kasir';
-      if (editingEntityId) updateEmployee(editingEntityId, { nama: eForm.nama, pin: eForm.telepon || '000000', role });
-      else addEmployee({ username: eForm.nama.split(' ')[0], nama: eForm.nama, pin: eForm.telepon || '000000', role, aktif: true });
+      if (editingEntityId) {
+        updateEmployee(editingEntityId, {
+          nama: eForm.nama,
+          role,
+          ...(eForm.telepon.trim() ? { pin: eForm.telepon.trim() } : {}),
+        });
+      } else {
+        addEmployee({ username: eForm.nama.split(' ')[0], nama: eForm.nama, pin: eForm.telepon.trim() || '000000', role, aktif: true });
+      }
     }
     soundSuccess();
     toast(editingEntityId ? 'Data diperbarui' : 'Data ditambahkan');
@@ -304,9 +434,20 @@ export const MasterPage: React.FC<{ initialSub?: string }> = ({ initialSub }) =>
                 <option value="Menipis">Stok Menipis</option>
                 <option value="Habis">Stok Habis</option>
               </select>
-              <input ref={csvInputRef} type="file" accept=".csv" onChange={handleCsvImport} className="hidden" />
+              <input ref={csvInputRef} type="file" accept=".xlsx,.csv" onChange={(e) => void handleCsvImport(e)} className="hidden" />
+              <button
+                type="button"
+                onClick={async () => {
+                  await downloadProductImportTemplate(settings.namaToko);
+                  toast('Template Excel berhasil diunduh!', 'info');
+                }}
+                className="flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-medium hover:border-[var(--accent-border)]"
+                title="Download contoh template Excel untuk import barang massal"
+              >
+                <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-500" /> Template
+              </button>
               <button onClick={() => csvInputRef.current?.click()} className="flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 font-medium">
-                <Upload className="h-3.5 w-3.5" /> Import CSV
+                <Upload className="h-3.5 w-3.5" /> Import Excel/CSV
               </button>
               <button
                 onClick={async () => {
@@ -497,11 +638,34 @@ export const MasterPage: React.FC<{ initialSub?: string }> = ({ initialSub }) =>
                     <span className={p.stok <= 0 ? 'text-rose-400' : p.stok <= p.stokMin ? 'text-amber-400' : 'text-emerald-400'}>
                       {p.stok} {p.satuan}
                     </span>
+                    {(() => {
+                      const bd = formatStockBreakdown(p);
+                      return bd ? (
+                        <div className="mt-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
+                          &asymp; {bd}
+                        </div>
+                      ) : null;
+                    })()}
                   </td>
                   <td className="font-mono-tabular px-4 py-2.5 text-right text-[var(--text-secondary)]">{formatRp(p.hargaBeli)}</td>
                   <td className="font-mono-tabular px-4 py-2.5 text-right font-bold">{formatRp(p.hargaJual)}</td>
                   <td className="font-mono-tabular px-4 py-2.5 text-right text-[var(--accent-primary)]">
-                    {p.hargaGrosir ? `${formatRp(p.hargaGrosir)} (≥${p.minQtyGrosir})` : '-'}
+                    {(() => {
+                      const tiers = getProductUnits(p).filter((u) => !u.isBase);
+                      if (tiers.length === 0 && !p.hargaGrosir) return '-';
+                      return (
+                        <div className="space-y-0.5">
+                          {p.hargaGrosir && p.minQtyGrosir && (
+                            <div>{formatRp(p.hargaGrosir)} (&ge;{p.minQtyGrosir})</div>
+                          )}
+                          {tiers.map((t) => (
+                            <div key={t.nama} className="text-[10px]">
+                              <span className="font-bold">{t.nama}</span> (&times;{t.isi}): {formatRp(t.hargaJual)}
+                            </div>
+                          ))}
+                        </div>
+                      );
+                    })()}
                   </td>
                   <td className="px-4 py-2.5 text-[var(--text-secondary)]">{p.lokasi || '-'}</td>
                   <td className="px-4 py-2.5">
@@ -646,10 +810,10 @@ export const MasterPage: React.FC<{ initialSub?: string }> = ({ initialSub }) =>
                   <td className="font-mono-tabular px-4 py-2.5 font-semibold">{e.username}</td>
                   <td className="px-4 py-2.5">{e.nama}</td>
                   <td className="px-4 py-2.5">{e.role}</td>
-                  <td className="font-mono-tabular px-4 py-2.5 text-[var(--text-secondary)]">{e.pin}</td>
+                  <td className="font-mono-tabular px-4 py-2.5 text-[var(--text-secondary)]">&bull;&bull;&bull;&bull;&bull;&bull;</td>
                   <td className="px-4 py-2.5">
                     <div className="flex justify-center gap-2">
-                      <button onClick={() => openEntityEdit(e.id, e.nama, e.pin, '', e.role)} className="text-[var(--accent-primary)]"><Edit3 className="h-3.5 w-3.5" /></button>
+                      <button onClick={() => openEntityEdit(e.id, e.nama, '', '', e.role)} className="text-[var(--accent-primary)]"><Edit3 className="h-3.5 w-3.5" /></button>
                       {e.username !== 'Master' && <button onClick={async () => { if (await confirm({ title: 'Hapus Karyawan', message: `Hapus ${e.nama}?`, danger: true })) { deleteEmployee(e.id); toast('Karyawan dihapus'); } }} className="text-rose-400"><Trash2 className="h-3.5 w-3.5" /></button>}
                     </div>
                   </td>
@@ -662,17 +826,125 @@ export const MasterPage: React.FC<{ initialSub?: string }> = ({ initialSub }) =>
 
       {/* Product Modal */}
       {showProdModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={() => setShowProdModal(false)}>
-          <form onSubmit={handleSaveProduct} className="w-full max-w-2xl rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6 shadow-2xl" onClick={(e) => e.stopPropagation()}>
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm" onClick={() => setShowProdModal(false)}>
+          <form onSubmit={handleSaveProduct} className="max-h-[92vh] w-full max-w-3xl overflow-y-auto rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6 shadow-2xl" onClick={(e) => e.stopPropagation()}>
             <div className="mb-4 flex items-center justify-between">
               <h3 className="text-lg font-bold">{editingProd ? 'Edit Barang' : 'Tambah Barang Baru'}</h3>
               <button type="button" onClick={() => setShowProdModal(false)}><X className="h-5 w-5" /></button>
             </div>
+
+            {!editingProd && (
+              <div className="mb-4 grid grid-cols-2 gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-1 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setInputMode('satuan')}
+                  className={`rounded-lg py-2 font-semibold transition ${
+                    inputMode === 'satuan'
+                      ? 'bg-[var(--bg-surface)] text-[var(--accent-primary)] shadow-sm'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  Input Satuan (Eceran)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInputMode('dus');
+                    applyBulkCalc(bulkForm, pForm.persenUntung || '20');
+                  }}
+                  className={`rounded-lg py-2 font-semibold transition ${
+                    inputMode === 'dus'
+                      ? 'bg-[var(--accent-primary)] text-white shadow-sm'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  Input Beli Per Dus / Grosir (Cepat)
+                </button>
+              </div>
+            )}
+
+            {!editingProd && inputMode === 'dus' && (() => {
+              const isi = Math.max(2, Number(bulkForm.isi) || 1);
+              const qtyKem = Math.max(0, Number(bulkForm.qtyKemasan) || 0);
+              const beliKem = Number(bulkForm.hargaBeliKemasan) || 0;
+              const baseLabel = (pForm.satuan || 'PCS').toUpperCase();
+              return (
+                <div className="mb-4 rounded-2xl border border-[var(--accent-border)] bg-[var(--accent-soft)] p-4 text-xs">
+                  <div className="mb-2.5 font-bold text-[var(--accent-primary)]">
+                    Kalkulator Beli Per {bulkForm.kemasan} (Otomatis Hitung Stok &amp; Modal/{baseLabel})
+                  </div>
+                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-5">
+                    <div>
+                      <label className="mb-1 block text-[10px] font-semibold uppercase text-[var(--text-secondary)]">Kemasan</label>
+                      <select
+                        value={bulkForm.kemasan}
+                        onChange={(e) => applyBulkCalc({ ...bulkForm, kemasan: e.target.value })}
+                        className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-2 font-semibold"
+                      >
+                        {['DUS', 'PAK', 'RENCENG', 'BAL', 'LUSIN', 'SLOP', 'KARUNG'].map((k) => (
+                          <option key={k} value={k}>{k}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[10px] font-semibold uppercase text-[var(--text-secondary)]">Isi ({baseLabel})</label>
+                      <input
+                        type="number"
+                        min={2}
+                        value={bulkForm.isi}
+                        onChange={(e) => applyBulkCalc({ ...bulkForm, isi: e.target.value })}
+                        className="font-mono-tabular w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-2 text-center font-bold"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[10px] font-semibold uppercase text-[var(--text-secondary)]">Beli ({bulkForm.kemasan})</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={bulkForm.qtyKemasan}
+                        onChange={(e) => applyBulkCalc({ ...bulkForm, qtyKemasan: e.target.value })}
+                        className="font-mono-tabular w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-2 text-center font-bold"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[10px] font-semibold uppercase text-[var(--text-secondary)]">Harga Beli / {bulkForm.kemasan}</label>
+                      <MoneyInput
+                        value={bulkForm.hargaBeliKemasan}
+                        onValueChange={(raw) => applyBulkCalc({ ...bulkForm, hargaBeliKemasan: raw })}
+                        placeholder="mis: 108.000"
+                        className="font-mono-tabular w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-2 font-bold"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[10px] font-semibold uppercase text-[var(--text-secondary)]">Jual / {bulkForm.kemasan}</label>
+                      <MoneyInput
+                        value={bulkForm.hargaJualKemasan}
+                        onValueChange={(raw) => applyBulkCalc({ ...bulkForm, hargaJualKemasan: raw })}
+                        placeholder="Otomatis +10%"
+                        className="font-mono-tabular w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-2 font-bold"
+                      />
+                    </div>
+                  </div>
+                  <div className="font-mono-tabular mt-2.5 flex flex-wrap gap-x-4 gap-y-1 text-[11px] font-semibold text-[var(--text-primary)]">
+                    <span>
+                      Stok: {qtyKem} {bulkForm.kemasan} &times; {isi} = <strong className="text-[var(--accent-primary)]">{qtyKem * isi} {baseLabel}</strong>
+                    </span>
+                    {beliKem > 0 && (
+                      <>
+                        <span>Modal/{baseLabel}: <strong>{formatRp(Math.round(beliKem / isi))}</strong></span>
+                        <span>Total Belanja: <strong>{formatRp(beliKem * qtyKem)}</strong></span>
+                      </>
+                    )}
+                  </div>
+                </div>
+              );
+            })()}
+
             <div className="grid grid-cols-1 gap-4 text-xs md:grid-cols-2">
               <div className="space-y-2.5">
                 <div>
                   <label className="mb-1 block text-[var(--text-secondary)]">Kode / Barcode *</label>
-                  <input required value={pForm.kode} onChange={(e) => setPForm({ ...pForm, kode: e.target.value })} className="font-mono-tabular w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2" />
+                  <input ref={kodeInputRef} required value={pForm.kode} onChange={(e) => setPForm({ ...pForm, kode: e.target.value })} className="font-mono-tabular w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2" />
                 </div>
                 <div>
                   <label className="mb-1 block text-[var(--text-secondary)]">Nama Barang *</label>
@@ -783,7 +1055,7 @@ export const MasterPage: React.FC<{ initialSub?: string }> = ({ initialSub }) =>
                 <div className="grid grid-cols-3 gap-2">
                   <div>
                     <label className="mb-1 block text-[var(--text-secondary)]">Stok</label>
-                    <input type="number" value={pForm.stok} onChange={(e) => setPForm({ ...pForm, stok: e.target.value })} className="font-mono-tabular w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2" />
+                    <input type="number" step="any" value={pForm.stok} onChange={(e) => setPForm({ ...pForm, stok: e.target.value })} className="font-mono-tabular w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2" />
                   </div>
                   <div>
                     <label className="mb-1 block text-[var(--text-secondary)]">Stok Min</label>
@@ -806,9 +1078,27 @@ export const MasterPage: React.FC<{ initialSub?: string }> = ({ initialSub }) =>
                 </div>
               </div>
             </div>
-            <button type="submit" className="mt-5 w-full rounded-xl bg-[var(--accent-primary)] py-3 text-sm font-bold text-white">
-              Simpan Barang
-            </button>
+            <ProductUnitEditor
+              baseUnitName={pForm.satuan}
+              baseBuyPrice={Number(pForm.hargaBeli) || 0}
+              baseSellPrice={Number(pForm.hargaJual) || 0}
+              units={pUnits}
+              onChange={setPUnits}
+            />
+            <div className="mt-5 flex flex-wrap gap-2">
+              {!editingProd && (
+                <button
+                  type="button"
+                  onClick={() => saveProductInternal(true)}
+                  className="ui-btn flex-1 rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)] py-3 text-sm font-bold text-[var(--accent-primary)] hover:opacity-90"
+                >
+                  Simpan &amp; Tambah Lagi
+                </button>
+              )}
+              <button type="submit" className="btn-primary flex-1 rounded-xl py-3 text-sm font-bold">
+                {editingProd ? 'Simpan Perubahan' : 'Simpan & Tutup'}
+              </button>
+            </div>
           </form>
         </div>
       )}
@@ -897,7 +1187,7 @@ export const MasterPage: React.FC<{ initialSub?: string }> = ({ initialSub }) =>
             <h3 className="mb-4 text-lg font-bold capitalize">{editingEntityId ? 'Edit' : 'Tambah'} {sub}</h3>
             <div className="space-y-3 text-sm">
               <input required value={eForm.nama} onChange={(e) => setEForm({ ...eForm, nama: e.target.value })} placeholder="Nama Lengkap" className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2.5" />
-              <input value={eForm.telepon} onChange={(e) => setEForm({ ...eForm, telepon: e.target.value })} placeholder={sub === 'karyawan' ? 'PIN 6-digit' : 'No. Telepon'} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2.5" />
+              <input value={eForm.telepon} onChange={(e) => setEForm({ ...eForm, telepon: e.target.value })} placeholder={sub === 'karyawan' ? (editingEntityId ? 'PIN baru (kosongkan jika tidak ubah)' : 'PIN 6-digit') : 'No. Telepon'} className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2.5" />
               {sub !== 'sales' && sub !== 'karyawan' && (
                 <input value={eForm.alamat} onChange={(e) => setEForm({ ...eForm, alamat: e.target.value })} placeholder="Alamat" className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2.5" />
               )}

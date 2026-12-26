@@ -7,7 +7,6 @@ import {
   PauseCircle,
   Plus,
   Printer,
-  QrCode,
   RotateCcw,
   Save,
   Search,
@@ -28,7 +27,15 @@ import {
   todayIso,
 } from '../lib/format';
 import { printSaleReceipt } from '../lib/receipt';
-import { calcCartTotals, calcEarnedPoints, calcLineItem } from '../lib/pricing';
+import {
+  calcCartTotals,
+  calcEarnedPoints,
+  calcLineItem,
+  findProductByCode,
+  getProductUnits,
+  roundStock,
+} from '../lib/pricing';
+import { QrisDisplay } from '../components/QrisDisplay';
 import { useAppStore } from '../store/useAppStore';
 import { useUiStore } from '../components/UiFeedback';
 import { MoneyInput } from '../components/MoneyInput';
@@ -177,12 +184,12 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
     qty: number,
     discPct: number,
     discNom = 0,
-    unitMode: 'kecil' | 'besar' = 'kecil'
+    selectedUnitName?: string
   ) =>
     calcLineItem({
       product: p,
       qty,
-      unitMode,
+      selectedUnitName,
       manualDiscPct: discPct,
       manualDiscNom: discNom,
       activePromos: promos,
@@ -197,10 +204,11 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
       return prev.map((x) => {
         const prod = products.find((p) => p.id === x.productId);
         if (!prod) return x;
-        const r = calcItemUnitAndTotal(prod, x.qty, x.diskonPersen, x.diskonNominal || 0, x.unitMode || 'kecil');
+        const r = calcItemUnitAndTotal(prod, x.qty, x.diskonPersen, x.diskonNominal || 0, x.satuan);
         return {
           ...x,
           satuan: r.unitLabel,
+          hargaBeli: r.unitCost,
           hargaJual: r.unitPrice,
           isGrosir: r.isGrosir,
           unitMultiplier: r.unitMultiplier,
@@ -214,61 +222,95 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pelanggan, promos, isMember]);
 
-  const toggleItemUnitMode = (productId: string) => {
+  const changeItemUnit = (productId: string, oldSatuan: string, nextSatuan: string) => {
+    if (oldSatuan === nextSatuan) return;
     const prod = products.find((p) => p.id === productId);
-    if (!prod || !prod.satuanBesar || !prod.isiSatuanBesar) return;
-    setItems((prev) =>
-      prev.map((x) => {
-        if (x.productId !== productId) return x;
-        const nextMode: 'kecil' | 'besar' = x.unitMode === 'besar' ? 'kecil' : 'besar';
-        const mult = nextMode === 'besar' ? prod.isiSatuanBesar || 1 : 1;
-        const maxAllowed = Math.max(1, Math.floor(prod.stok / mult));
-        const nextQty = Math.min(x.qty, maxAllowed);
-        const r = calcItemUnitAndTotal(prod, nextQty, x.diskonPersen, x.diskonNominal || 0, nextMode);
-        return {
-          ...x,
-          qty: nextQty,
-          unitMode: nextMode,
-          unitMultiplier: r.unitMultiplier,
-          satuan: r.unitLabel,
-          hargaJual: r.unitPrice,
-          isGrosir: r.isGrosir,
-          promoLabel: r.promoLabel,
-          promoDiscount: r.promoDiscount,
-          total: r.total,
-        };
-      })
-    );
+    if (!prod) return;
+    const targetUnit = getProductUnits(prod).find((u) => u.nama === nextSatuan);
+    if (!targetUnit) return;
+
+    const otherUsed = items
+      .filter((x) => x.productId === productId && x.satuan !== oldSatuan && x.satuan !== nextSatuan)
+      .reduce((sum, x) => sum + x.qty * (x.unitMultiplier || 1), 0);
+    const avail = Math.max(0, prod.stok - otherUsed);
+    if (avail < targetUnit.isi) {
+      soundError();
+      toast(`Sisa stok (${avail} ${prod.satuan}) tidak cukup untuk 1 ${targetUnit.nama}`, 'error');
+      return;
+    }
+
+    setItems((prev) => {
+      const source = prev.find((x) => x.productId === productId && x.satuan === oldSatuan);
+      if (!source) return prev;
+      const existingTarget = prev.find((x) => x.productId === productId && x.satuan === nextSatuan);
+      const maxAllowed = roundStock(Math.floor((avail / targetUnit.isi) * 1000) / 1000);
+      const mergedQty = roundStock(Math.min(maxAllowed, source.qty + (existingTarget?.qty || 0)));
+      const r = calcItemUnitAndTotal(prod, mergedQty, source.diskonPersen, source.diskonNominal || 0, nextSatuan);
+      const updated: SaleItem = {
+        ...source,
+        qty: mergedQty,
+        satuan: r.unitLabel,
+        hargaBeli: r.unitCost,
+        hargaJual: r.unitPrice,
+        isGrosir: r.isGrosir,
+        unitMode: targetUnit.isBase ? 'kecil' : 'besar',
+        unitMultiplier: r.unitMultiplier,
+        promoLabel: r.promoLabel,
+        promoDiscount: r.promoDiscount,
+        total: r.total,
+      };
+      if (existingTarget) {
+        return prev
+          .filter((x) => !(x.productId === productId && x.satuan === oldSatuan))
+          .map((x) => (x.productId === productId && x.satuan === nextSatuan ? updated : x));
+      }
+      return prev.map((x) => (x.productId === productId && x.satuan === oldSatuan ? updated : x));
+    });
   };
 
-  const addProductToCart = (p: Product, qty = 1) => {
+  const addProductToCart = (p: Product, qty = 1, preferredUnitName?: string) => {
     if (p.stok <= 0) {
       soundError();
       toast(`Stok ${p.nama} habis!`, 'error');
       return;
     }
+    const units = getProductUnits(p);
+    const chosenUnit =
+      (preferredUnitName && units.find((u) => u.nama === preferredUnitName.toUpperCase())) ||
+      units[0];
+
+    const otherUsed = items
+      .filter((i) => i.productId === p.id && i.satuan !== chosenUnit.nama)
+      .reduce((sum, i) => sum + i.qty * (i.unitMultiplier || 1), 0);
+    const availStock = Math.max(0, p.stok - otherUsed);
+    if (availStock < chosenUnit.isi) {
+      soundError();
+      toast(`Stok tersisa (${availStock} ${p.satuan}) tidak cukup untuk 1 ${chosenUnit.nama}`, 'error');
+      return;
+    }
+
     soundBeep();
-    setLastScannedId(p.id);
+    setLastScannedId(`${p.id}-${chosenUnit.nama}`);
     setLastScanTs(Date.now());
     setItems((prev) => {
-      const existing = prev.find((i) => i.productId === p.id);
+      const existing = prev.find((i) => i.productId === p.id && i.satuan === chosenUnit.nama);
+      const maxQty = roundStock(Math.floor((availStock / chosenUnit.isi) * 1000) / 1000);
       if (existing) {
-        const mult = existing.unitMultiplier || 1;
-        const maxQty = Math.max(1, Math.floor(p.stok / mult));
-        const nextQty = Math.min(maxQty, existing.qty + qty);
+        const nextQty = roundStock(Math.min(maxQty, existing.qty + qty));
         const r = calcItemUnitAndTotal(
           p,
           nextQty,
           existing.diskonPersen,
           existing.diskonNominal || 0,
-          existing.unitMode || 'kecil'
+          chosenUnit.nama
         );
         return prev.map((i) =>
-          i.productId === p.id
+          i.productId === p.id && i.satuan === chosenUnit.nama
             ? {
                 ...i,
                 qty: nextQty,
                 satuan: r.unitLabel,
+                hargaBeli: r.unitCost,
                 hargaJual: r.unitPrice,
                 isGrosir: r.isGrosir,
                 unitMultiplier: r.unitMultiplier,
@@ -279,9 +321,9 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
             : i
         );
       }
-      const nextQty = Math.min(p.stok, qty);
+      const nextQty = Math.min(maxQty, qty);
       const disc = p.diskonPersen || 0;
-      const r = calcItemUnitAndTotal(p, nextQty, disc, 0, 'kecil');
+      const r = calcItemUnitAndTotal(p, nextQty, disc, 0, chosenUnit.nama);
       return [
         {
           productId: p.id,
@@ -289,13 +331,13 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
           nama: p.nama,
           satuan: r.unitLabel,
           qty: nextQty,
-          hargaBeli: p.hargaBeli,
+          hargaBeli: r.unitCost,
           hargaJual: r.unitPrice,
           diskonPersen: disc,
           diskonNominal: 0,
           catatan: '',
           isGrosir: r.isGrosir,
-          unitMode: 'kecil',
+          unitMode: chosenUnit.isBase ? 'kecil' : 'besar',
           unitMultiplier: r.unitMultiplier,
           promoLabel: r.promoLabel,
           promoDiscount: r.promoDiscount,
@@ -306,24 +348,29 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
     });
   };
 
-  const updateItemQty = (productId: string, nextQtyRaw: number) => {
+  const updateItemQty = (productId: string, satuan: string, nextQtyRaw: number) => {
     const prod = products.find((p) => p.id === productId);
     if (!prod) return;
     if (nextQtyRaw <= 0) {
-      setItems((prev) => prev.filter((x) => x.productId !== productId));
+      setItems((prev) => prev.filter((x) => !(x.productId === productId && x.satuan === satuan)));
       return;
     }
-    setItems((prev) =>
-      prev.map((x) => {
-        if (x.productId !== productId) return x;
+    setItems((prev) => {
+      const otherUsed = prev
+        .filter((x) => x.productId === productId && x.satuan !== satuan)
+        .reduce((sum, x) => sum + x.qty * (x.unitMultiplier || 1), 0);
+      const avail = Math.max(0, prod.stok - otherUsed);
+      return prev.map((x) => {
+        if (!(x.productId === productId && x.satuan === satuan)) return x;
         const mult = x.unitMultiplier || 1;
-        const maxQty = Math.max(1, Math.floor(prod.stok / mult));
-        const nextQty = Math.min(maxQty, nextQtyRaw);
-        const r = calcItemUnitAndTotal(prod, nextQty, x.diskonPersen, x.diskonNominal || 0, x.unitMode || 'kecil');
+        const maxQty = roundStock(Math.floor((avail / mult) * 1000) / 1000);
+        const nextQty = roundStock(Math.min(maxQty, nextQtyRaw));
+        const r = calcItemUnitAndTotal(prod, nextQty, x.diskonPersen, x.diskonNominal || 0, x.satuan);
         return {
           ...x,
           qty: nextQty,
           satuan: r.unitLabel,
+          hargaBeli: r.unitCost,
           hargaJual: r.unitPrice,
           isGrosir: r.isGrosir,
           unitMultiplier: r.unitMultiplier,
@@ -331,8 +378,8 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
           promoDiscount: r.promoDiscount,
           total: r.total,
         };
-      })
-    );
+      });
+    });
   };
 
   const processScannedCode = (rawInput: string) => {
@@ -342,17 +389,15 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
     let kode = raw;
     if (raw.includes('*')) {
       const [qStr, kStr] = raw.split('*');
-      const parsed = parseInt(qStr, 10);
+      const parsed = parseFloat(qStr.replace(',', '.'));
       if (!isNaN(parsed) && parsed > 0 && kStr) {
-        qty = parsed;
+        qty = roundStock(parsed);
         kode = kStr.trim();
       }
     }
-    const found = products.find(
-      (p) => p.kode.toLowerCase() === kode.toLowerCase() || p.nama.toLowerCase() === kode.toLowerCase()
-    );
+    const found = findProductByCode(products, kode);
     if (found) {
-      addProductToCart(found, qty);
+      addProductToCart(found.product, qty, found.unitName);
       return true;
     }
     return false;
@@ -843,10 +888,11 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
                   <tbody className="divide-y divide-[var(--border-subtle)] text-sm">
                     {items.map((item, idx) => {
                       const prod = products.find((p) => p.id === item.productId);
-                      const isLatest = item.productId === lastScannedId;
+                      const unitOptions = prod ? getProductUnits(prod) : [];
+                      const isLatest = `${item.productId}-${item.satuan}` === lastScannedId;
                       return (
                         <tr
-                          key={`${item.productId}-${isLatest ? lastScanTs : 'row'}`}
+                          key={`${item.productId}-${item.satuan}-${isLatest ? lastScanTs : 'row'}`}
                           className={`group transition-[background-color] duration-150 hover:bg-[var(--bg-elevated)]/60 ${
                             isLatest ? 'animate-flash-green border-l-[3px] border-l-[var(--accent-primary)]' : ''
                           }`}
@@ -868,45 +914,50 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
                                 </span>
                               )}
                             </div>
-                            <div className="font-mono-tabular mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
+                            <div className="font-mono-tabular mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
                               <span>
-                                {item.kode} · {item.satuan}
-                                {item.unitMultiplier && item.unitMultiplier > 1 ? ` (${item.unitMultiplier} ${prod?.satuan || 'PCS'})` : ''}
-                                {prod ? ` · Sisa stok ${prod.stok}` : ''}
+                                {item.kode}
+                                {item.unitMultiplier && item.unitMultiplier > 1 ? ` · 1 ${item.satuan} = ${item.unitMultiplier} ${prod?.satuan || 'PCS'}` : ''}
+                                {prod ? ` · Sisa stok ${prod.stok} ${prod.satuan}` : ''}
                               </span>
-                              {prod?.satuanBesar && prod.isiSatuanBesar && prod.isiSatuanBesar > 1 && (
-                                <button
-                                  type="button"
-                                  onClick={() => toggleItemUnitMode(item.productId)}
-                                  className="rounded border border-[var(--accent-border)] bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-bold text-[var(--accent-primary)] hover:opacity-80"
-                                  title="Ganti satuan jual"
+                              {unitOptions.length > 1 && (
+                                <select
+                                  value={item.satuan}
+                                  onChange={(e) => changeItemUnit(item.productId, item.satuan, e.target.value)}
+                                  className="rounded-md border border-[var(--accent-border)] bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-bold text-[var(--accent-primary)] outline-none"
+                                  title="Pilih satuan jual (Pcs / Renceng / Dus)"
                                 >
-                                  {item.unitMode === 'besar' ? `Ubah ke ${prod.satuan}` : `Ubah ke ${prod.satuanBesar} (×${prod.isiSatuanBesar})`}
-                                </button>
+                                  {unitOptions.map((u) => (
+                                    <option key={u.nama} value={u.nama}>
+                                      {u.nama}{u.isi > 1 ? ` (×${u.isi})` : ''} — {formatRp(u.hargaJual)}
+                                    </option>
+                                  ))}
+                                </select>
                               )}
                             </div>
                           </td>
                           <td className="px-4 py-3.5">
                             <div className="flex items-center justify-center gap-1.5">
                               <button
-                                onClick={() => updateItemQty(item.productId, item.qty - 1)}
+                                onClick={() => updateItemQty(item.productId, item.satuan, item.qty - 1)}
                                 className="ui-btn flex h-9 w-9 items-center justify-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-rose-500/40 hover:text-rose-500"
                               >
                                 <Minus className="h-3.5 w-3.5" />
                               </button>
                               <input
                                 type="number"
-                                min={1}
-                                max={prod ? Math.max(1, Math.floor(prod.stok / (item.unitMultiplier || 1))) : 9999}
+                                step="any"
+                                min={0.01}
+                                max={prod ? roundStock(prod.stok / (item.unitMultiplier || 1)) : 9999}
                                 value={item.qty}
                                 onChange={(e) => {
-                                  const q = parseInt(e.target.value, 10);
-                                  if (!isNaN(q) && q >= 1) updateItemQty(item.productId, q);
+                                  const q = parseFloat(e.target.value);
+                                  if (!isNaN(q) && q > 0) updateItemQty(item.productId, item.satuan, roundStock(q));
                                 }}
-                                className="font-mono-tabular h-9 w-14 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-center text-sm font-bold outline-none focus:border-[var(--accent-primary)]"
+                                className="font-mono-tabular h-9 w-16 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-center text-sm font-bold outline-none focus:border-[var(--accent-primary)]"
                               />
                               <button
-                                onClick={() => prod && addProductToCart(prod, 1)}
+                                onClick={() => prod && addProductToCart(prod, 1, item.satuan)}
                                 className="ui-btn flex h-9 w-9 items-center justify-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--accent-border)] hover:text-[var(--accent-primary)]"
                               >
                                 <Plus className="h-3.5 w-3.5" />
@@ -927,17 +978,18 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
                                 const d = Math.min(100, Math.max(0, Number(e.target.value) || 0));
                                 setItems((prev) =>
                                   prev.map((x) => {
-                                    if (x.productId !== item.productId) return x;
+                                    if (!(x.productId === item.productId && x.satuan === item.satuan)) return x;
                                     const r = calcItemUnitAndTotal(
                                       prod,
                                       x.qty,
                                       d,
                                       x.diskonNominal || 0,
-                                      x.unitMode || 'kecil'
+                                      x.satuan
                                     );
                                     return {
                                       ...x,
                                       diskonPersen: d,
+                                      hargaBeli: r.unitCost,
                                       hargaJual: r.unitPrice,
                                       isGrosir: r.isGrosir,
                                       promoLabel: r.promoLabel,
@@ -955,7 +1007,11 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
                           </td>
                           <td className="px-3 py-3.5 text-center">
                             <button
-                              onClick={() => setItems((prev) => prev.filter((x) => x.productId !== item.productId))}
+                              onClick={() =>
+                                setItems((prev) =>
+                                  prev.filter((x) => !(x.productId === item.productId && x.satuan === item.satuan))
+                                )
+                              }
                               className="ui-btn inline-flex h-9 w-9 items-center justify-center rounded-xl text-[var(--text-secondary)] hover:bg-rose-500/10 hover:text-rose-500"
                               title="Hapus item"
                             >
@@ -1440,10 +1496,7 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
             )}
 
             {jenisBayar === 'Tunai' && metodeBayar === 'QRIS' && (
-              <div className="mb-4 flex flex-col items-center rounded-xl bg-white p-4 text-slate-900">
-                <QrCode className="h-28 w-28" />
-                <span className="mt-2 text-xs font-semibold">Scan QRIS senilai {formatRp(grandTotal)}</span>
-              </div>
+              <QrisDisplay settings={settings} amount={grandTotal} size={196} />
             )}
 
             {jenisBayar === 'Kredit' && (
@@ -1552,15 +1605,37 @@ export const CashierPage: React.FC<CashierPageProps> = ({ onExit }) => {
               </div>
             )}
 
-            <button
-              type="button"
-              onClick={closeCompletedFeedback}
-              className="btn-primary mt-6 flex h-12 w-full items-center justify-center gap-2 rounded-xl text-sm font-bold"
-              autoFocus
-            >
-              <span>Kembali ke Kasir</span>
-              <kbd className="font-mono-tabular rounded-md bg-white/20 px-2 py-0.5 text-[11px]">Enter</kbd>
-            </button>
+            <div className="mt-6 flex gap-2">
+              {lastPrintedSale && lastPrintedSale.faktur === completedSaleFeedback.faktur && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void printSaleReceipt(lastPrintedSale, settings)
+                      .then((res) => {
+                        toast(
+                          res.mode === 'silent'
+                            ? `Struk dicetak ulang ke ${res.printer || 'Default Printer'}`
+                            : 'Dialog cetak ulang dibuka',
+                          'info'
+                        );
+                      })
+                      .catch((err) => toast(`Gagal cetak ulang: ${String(err)}`, 'error'));
+                  }}
+                  className="ui-btn flex h-12 items-center justify-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-4 text-xs font-semibold hover:border-[var(--accent-border)]"
+                >
+                  <Printer className="h-4 w-4" /> Cetak Ulang
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={closeCompletedFeedback}
+                className="btn-primary flex h-12 flex-1 items-center justify-center gap-2 rounded-xl text-sm font-bold"
+                autoFocus
+              >
+                <span>Kembali ke Kasir</span>
+                <kbd className="font-mono-tabular rounded-md bg-white/20 px-2 py-0.5 text-[11px]">Enter</kbd>
+              </button>
+            </div>
           </div>
         </div>
       )}

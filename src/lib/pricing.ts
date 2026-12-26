@@ -1,9 +1,138 @@
-import type { Product, PromoRule, SaleItem } from '../types/pos';
+import type { Product, PromoRule, Sale, SaleItem } from '../types/pos';
+
+export function roundStock(val: number): number {
+  return Math.round(val * 1000) / 1000;
+}
+
+export function getSaleItemNetQty(item: SaleItem): number {
+  return roundStock(Math.max(0, item.qty - (item.returnedQty || 0)));
+}
+
+export function getSaleReturnedAmount(sale: Sale): number {
+  if (sale.status === 'Retur') return sale.total;
+  if (sale.returnedAmount !== undefined) {
+    return Math.min(sale.total, Math.max(0, sale.returnedAmount));
+  }
+  // Fallback for legacy partially-returned sales saved before returnedAmount existed
+  const derived = sale.items.reduce((sum, i) => {
+    const ret = i.returnedQty || 0;
+    if (ret <= 0 || i.qty <= 0) return sum;
+    return sum + Math.round((i.total / i.qty) * ret);
+  }, 0);
+  return Math.min(sale.total, Math.max(0, derived));
+}
+
+export function getSaleNetTotal(sale: Sale): number {
+  return Math.max(0, sale.total - getSaleReturnedAmount(sale));
+}
+
+export function getSaleNetHpp(sale: Sale): number {
+  if (sale.status === 'Retur') return 0;
+  return sale.items.reduce(
+    (sum, i) => sum + Math.round(i.hargaBeli * getSaleItemNetQty(i)),
+    0
+  );
+}
+
+export interface NormalizedUnit {
+  nama: string;
+  isi: number;
+  hargaJual: number;
+  barcode?: string;
+  isBase: boolean;
+}
+
+export function getProductUnits(product: Product): NormalizedUnit[] {
+  const units: NormalizedUnit[] = [
+    {
+      nama: product.satuan || 'PCS',
+      isi: 1,
+      hargaJual: product.hargaJual,
+      barcode: product.kode,
+      isBase: true,
+    },
+  ];
+
+  const seen = new Set<string>([units[0].nama.trim().toUpperCase()]);
+
+  if (Array.isArray(product.satuanJual)) {
+    for (const u of product.satuanJual) {
+      const nama = (u.nama || '').trim().toUpperCase();
+      if (!nama || u.isi <= 1 || seen.has(nama)) continue;
+      seen.add(nama);
+      units.push({
+        nama,
+        isi: Math.round(u.isi),
+        hargaJual: Math.max(0, Math.round(u.hargaJual || 0)),
+        barcode: u.barcode?.trim() || undefined,
+        isBase: false,
+      });
+    }
+  }
+
+  // Legacy fallback: satuanBesar / isiSatuanBesar
+  if (product.satuanBesar && product.isiSatuanBesar && product.isiSatuanBesar > 1) {
+    const legacyName = product.satuanBesar.trim().toUpperCase();
+    if (!seen.has(legacyName)) {
+      const perUnit = product.hargaGrosir || product.hargaJual;
+      units.push({
+        nama: legacyName,
+        isi: Math.round(product.isiSatuanBesar),
+        hargaJual: perUnit * Math.round(product.isiSatuanBesar),
+        isBase: false,
+      });
+    }
+  }
+
+  return units.sort((a, b) => a.isi - b.isi);
+}
+
+export function findProductByCode(
+  products: Product[],
+  rawCode: string
+): { product: Product; unitName?: string } | null {
+  const q = rawCode.trim().toLowerCase();
+  if (!q) return null;
+
+  // 1. Exact base product barcode/kode match
+  const exactBase = products.find((p) => p.kode.toLowerCase() === q);
+  if (exactBase) return { product: exactBase };
+
+  // 2. Exact packaging barcode match inside satuanJual (e.g., RENCENG / DUS barcode)
+  for (const p of products) {
+    if (!Array.isArray(p.satuanJual)) continue;
+    for (const u of p.satuanJual) {
+      if (u.barcode && u.barcode.trim().toLowerCase() === q) {
+        return { product: p, unitName: u.nama.trim().toUpperCase() };
+      }
+    }
+  }
+
+  // 3. Exact product name match
+  const exactName = products.find((p) => p.nama.toLowerCase() === q);
+  if (exactName) return { product: exactName };
+
+  return null;
+}
+
+export function formatStockBreakdown(product: Product): string | null {
+  if (product.stok <= 0) return null;
+  const nonBase = getProductUnits(product).filter((u) => !u.isBase && u.isi > 1);
+  if (nonBase.length === 0) return null;
+
+  const largest = nonBase[nonBase.length - 1];
+  const whole = Math.floor(product.stok / largest.isi);
+  const rem = product.stok % largest.isi;
+  if (whole <= 0) return null;
+  if (rem === 0) return `${whole} ${largest.nama}`;
+  return `${whole} ${largest.nama} + ${rem} ${product.satuan}`;
+}
 
 export interface CalcLineItemParams {
   product: Product;
   qty: number;
   unitMode?: 'kecil' | 'besar';
+  selectedUnitName?: string;
   manualDiscPct?: number;
   manualDiscNom?: number;
   activePromos?: PromoRule[];
@@ -13,6 +142,7 @@ export interface CalcLineItemParams {
 
 export interface CalcLineItemResult {
   unitPrice: number;
+  unitCost: number;
   unitLabel: string;
   unitMultiplier: number;
   stockUnits: number;
@@ -34,6 +164,7 @@ export function calcLineItem(params: CalcLineItemParams): CalcLineItemResult {
     product,
     qty,
     unitMode = 'kecil',
+    selectedUnitName,
     manualDiscPct = 0,
     manualDiscNom = 0,
     activePromos = [],
@@ -41,21 +172,35 @@ export function calcLineItem(params: CalcLineItemParams): CalcLineItemResult {
     today = new Date().toISOString().slice(0, 10),
   } = params;
 
-  const hasBigUnit = Boolean(product.satuanBesar && product.isiSatuanBesar && product.isiSatuanBesar > 1);
-  const effectiveMode: 'kecil' | 'besar' = unitMode === 'besar' && hasBigUnit ? 'besar' : 'kecil';
-  const unitMultiplier = effectiveMode === 'besar' && product.isiSatuanBesar ? product.isiSatuanBesar : 1;
-  const unitLabel = effectiveMode === 'besar' && product.satuanBesar ? product.satuanBesar : product.satuan;
-  const stockUnits = qty * unitMultiplier;
+  const units = getProductUnits(product);
+  let chosenUnit = units[0];
 
-  const qualifiesWholesale = Boolean(
-    product.hargaGrosir &&
-      ((product.minQtyGrosir && stockUnits >= product.minQtyGrosir) || effectiveMode === 'besar')
-  );
+  if (selectedUnitName) {
+    const match = units.find((u) => u.nama.toUpperCase() === selectedUnitName.trim().toUpperCase());
+    if (match) chosenUnit = match;
+  } else if (unitMode === 'besar' && units.length > 1) {
+    chosenUnit = units[units.length - 1];
+  }
 
-  const perSmallUnitPrice = qualifiesWholesale && product.hargaGrosir ? product.hargaGrosir : product.hargaJual;
-  const unitPrice = perSmallUnitPrice * unitMultiplier;
+  const unitMultiplier = chosenUnit.isi;
+  const unitLabel = chosenUnit.nama;
+  const stockUnits = roundStock(qty * unitMultiplier);
+  const unitCost = Math.round(product.hargaBeli * unitMultiplier);
 
-  const grossLine = unitPrice * qty;
+  let unitPrice = chosenUnit.hargaJual;
+  let isGrosir = !chosenUnit.isBase;
+
+  if (chosenUnit.isBase) {
+    const qualifiesWholesale = Boolean(
+      product.hargaGrosir && product.minQtyGrosir && stockUnits >= product.minQtyGrosir
+    );
+    if (qualifiesWholesale && product.hargaGrosir) {
+      unitPrice = product.hargaGrosir;
+      isGrosir = true;
+    }
+  }
+
+  const grossLine = Math.round(unitPrice * qty);
   const afterManualPct = Math.round(grossLine * (1 - Math.min(100, Math.max(0, manualDiscPct)) / 100));
   const afterManual = Math.max(0, afterManualPct - Math.max(0, manualDiscNom));
 
@@ -71,7 +216,8 @@ export function calcLineItem(params: CalcLineItemParams): CalcLineItemResult {
     if (rule.tipe === 'buy_x_get_y') {
       const minQty = Math.max(1, rule.minQty || 0);
       const bonusQty = Math.max(1, rule.bonusQty || 0);
-      const matchesProduct = !targetLower || product.kode.toLowerCase() === targetLower || product.id === rule.target;
+      const matchesProduct =
+        !targetLower || product.kode.toLowerCase() === targetLower || product.id === rule.target;
       if (matchesProduct && qty >= minQty + bonusQty) {
         const bundleCount = Math.floor(qty / (minQty + bonusQty));
         const freeQty = bundleCount * bonusQty;
@@ -105,10 +251,11 @@ export function calcLineItem(params: CalcLineItemParams): CalcLineItemResult {
 
   return {
     unitPrice,
+    unitCost,
     unitLabel,
     unitMultiplier,
     stockUnits,
-    isGrosir: qualifiesWholesale,
+    isGrosir,
     promoLabel: bestPromoLabel,
     promoDiscount: bestPromoDiscount,
     total,
